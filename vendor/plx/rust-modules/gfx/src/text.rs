@@ -1102,6 +1102,8 @@ const ARABIC_FONT: &str = "appfont-arabic.ttf";
 const ARABIC_BOLD_FONT: &str = "appfont-arabic-bold.ttf";
 const HEBREW_FONT: &str = "appfont-hebrew.ttf";
 const HEBREW_BOLD_FONT: &str = "appfont-hebrew-bold.ttf";
+/// The bundled Armenian fallback face.
+const ARMENIAN_FONT: &str = "appfont-armenian.ttf";
 /// The television's pan-CJK fallback. Distinct from [`DROIDSANS`], which is the *Latin* face and a
 /// defect path: reaching this one is normal and expected on a Korean library.
 const DROIDSANS_FALLBACK: &str = "/usr/share/fonts/DroidSansFallback.ttf";
