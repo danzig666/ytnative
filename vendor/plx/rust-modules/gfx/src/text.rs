@@ -1153,6 +1153,17 @@ fn link_file(link: Link) -> std::path::PathBuf {
         Link::Arabic => plx_base::paths::in_app_dir(ARABIC_FONT),
         Link::Hebrew => plx_base::paths::in_app_dir(HEBREW_FONT),
         Link::Sys => std::path::PathBuf::from(DROIDSANS_FALLBACK),
+        Link::Armenian => {
+    let tv = std::path::PathBuf::from(
+        SCRIPT_FONTS[Link::Armenian as usize - 6]
+    );
+
+    if tv.exists() {
+        tv
+    } else {
+        plx_base::paths::in_app_dir(ARMENIAN_FONT)
+    }
+        }
         l => {
             let tv = std::path::PathBuf::from(SCRIPT_FONTS[l as usize - 6]);
             match BUNDLED_SCRIPT_FONTS.get(l as usize - 6) {
