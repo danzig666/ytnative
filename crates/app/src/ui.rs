@@ -1351,3 +1351,26 @@ mod bundled_script_font_tests {
         }
     }
 }
+#[test]
+fn bundled_armenian_face_covers_armenian_letters() {
+    let pkg = std::path::Path::new(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/pkg")
+    );
+
+    let c = plx_base::fontcov::of_file(
+        &pkg.join("appfont-armenian.ttf")
+    )
+    .expect("bundled Armenian font must exist");
+
+    for cp in [
+        0x0531, // Ա
+        0x0561, // ա
+        0x0552, // Ւ
+        0x0587, // և
+    ] {
+        assert!(
+            c.contains(cp),
+            "Armenian font missing U+{cp:04X}"
+        );
+    }
+}
