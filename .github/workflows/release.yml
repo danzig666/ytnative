@@ -110,9 +110,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" dist/* \
-            --title "ytnative $TAG" \
-            --notes-file docs/release-notes.md
+          # A run repeated after it failed part way (the release made, the Homebrew repository
+          # not): the release is there already, and takes this build's files.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "ytnative $TAG" \
+              --notes-file docs/release-notes.md
+          fi
 
   pages:
     # Publishes the Homebrew Channel repository index (tag pushes and the daily release only).
