@@ -38,6 +38,10 @@ pub struct Item {
     pub badge: Option<String>,
     /// 0..=100 when the user has partially watched it.
     pub progress: Option<u8>,
+    /// Where YouTube resumes it, to the second (`watchEndpoint.startTimeSeconds` of the card):
+    /// `progress` is a whole percentage, up to a minute behind on a long video.
+    #[serde(default)]
+    pub resume_secs: Option<u64>,
     /// Only the channel's members can watch it (YouTube's "Members only" badge).
     #[serde(default)]
     pub members_only: bool,

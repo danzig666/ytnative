@@ -569,6 +569,7 @@ fn main() {
                         // The mini player's video plays on and its picture is placed again; the
                         // player's page keeps its video paused, as the viewer finds it.
                         rig.mini_return(!foreground);
+                        rig.back_in_front(!foreground);
                         foreground = true;
                         viewer_back = true;
                         // The time away is not idle time in front of the app: no blank the moment

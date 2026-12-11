@@ -216,6 +216,7 @@ fn tile(t: &Value) -> Option<Item> {
         thumbnail: best_thumb(&header["thumbnail"]["thumbnails"]),
         badge,
         progress,
+        resume_secs: start_secs(&t["onSelectCommand"]),
         members_only: members_only(t),
         endpoint,
         menu: crate::actions::menu_actions(t),
@@ -296,6 +297,7 @@ fn lockup(l: &Value) -> Option<Item> {
         thumbnail: img["image"]["sources"].as_array().and_then(|s| pick_largest(s)),
         badge,
         progress,
+        resume_secs: start_secs(cmd),
         members_only: members_only(l),
         endpoint,
         menu: crate::actions::menu_actions(l),
@@ -315,6 +317,11 @@ fn members_only(v: &Value) -> bool {
 }
 
 /// Endpoint from any command object (`onSelectCommand`, `navigationEndpoint`, `innertubeCommand`).
+/// A watch command's start, to the second (YouTube's resume point on a partly watched card).
+fn start_secs(c: &Value) -> Option<u64> {
+    c["watchEndpoint"]["startTimeSeconds"].as_u64().filter(|s| *s > 0)
+}
+
 pub fn endpoint(c: &Value) -> Option<Endpoint> {
     if let Some(w) = c.get("watchEndpoint") {
         return Some(Endpoint::Watch {
@@ -508,6 +515,17 @@ mod members_only_tests {
             "metadata": {"tileMetadataRenderer": {"title": {"simpleText": "My Mix"}}}});
         assert_eq!(super::tile(&tile("MIX")).unwrap().kind, crate::model::ItemKind::Mix);
         assert_eq!(super::tile(&tile("PLAYLISTS")).unwrap().kind, crate::model::ItemKind::Playlist);
+    }
+
+    /// A partly watched tile resumes at YouTube's second, not only its whole percentage.
+    #[test]
+    fn resume_second_of_a_partly_watched_tile() {
+        let tile = |cmd: serde_json::Value| json!({"contentType": "TILE_CONTENT_TYPE_VIDEO", "contentId": "vid",
+            "header": {"tileHeaderRenderer": {"thumbnailOverlays": [{"thumbnailOverlayResumePlaybackRenderer": {"percentDurationWatched": 41}}]}},
+            "metadata": {"tileMetadataRenderer": {"title": {"simpleText": "V"}}}, "onSelectCommand": cmd});
+        let it = super::tile(&tile(json!({"watchEndpoint": {"videoId": "vid", "startTimeSeconds": 1234}}))).unwrap();
+        assert_eq!((it.progress, it.resume_secs), (Some(41), Some(1234)));
+        assert_eq!(super::tile(&tile(json!({"watchEndpoint": {"videoId": "vid"}}))).unwrap().resume_secs, None);
     }
 
     #[test]

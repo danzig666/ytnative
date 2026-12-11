@@ -646,17 +646,22 @@ impl Store {
         self.feeds.values().flat_map(|f| f.cards.iter()).any(|c| c.video_id() == Some(video_id) && c.item.kind == ItemKind::Live)
     }
 
-    /// The position a video's card stands for: its watched percentage of its duration badge.
-    /// Nothing up to 10% (opened and closed at once) or at 100%, as SmartTube's
-    /// `Video.getPositionFromPercentWatched`.
+    /// The position a video's card stands for, ms, as SmartTube's `Video.getPositionMs`: YouTube's
+    /// resume second when the card has one, else its watched percentage of its duration badge (a
+    /// whole percent: up to a minute behind on a long video), nothing up to 10% (opened and
+    /// closed at once) or at 100% (`getPositionFromPercentWatched`).
     pub fn resume_point(&self, video_id: &str) -> Option<u64> {
         let card = self.feeds.values().flat_map(|f| f.cards.iter()).find(|c| c.video_id() == Some(video_id))?;
+        let dur = parse_duration(card.item.badge.as_deref()?);
+        let exact = card.item.resume_secs.map(|s| s * 1000).filter(|ms| dur.is_none_or(|d| *ms < d));
+        if exact.is_some() {
+            return exact;
+        }
         let pct = card.item.progress? as u64;
         if !(11..100).contains(&pct) {
             return None;
         }
-        let dur = parse_duration(card.item.badge.as_deref()?)?;
-        Some(dur * pct / 100)
+        Some(dur? * pct / 100)
     }
 
     /// The cards of "Continue watching" (nothing while the setting is off).
@@ -686,9 +691,33 @@ impl Store {
     /// The account's YouTube history was read: its unfinished videos (every device) go in
     /// "Continue watching". `None`: signed out (this TV's record only).
     pub fn set_continue_history(&mut self, history: Option<Vec<Item>>) {
+        if let Some(h) = &history {
+            self.sync_youtube_progress(h);
+        }
         self.continue_history = history.map(|h| continue_from_history(&h)).unwrap_or_default();
         self.played_since_history.clear();
         self.refresh_continue_row();
+    }
+
+    /// YouTube's history was read again: the cards loaded before it (Home kept from hours ago,
+    /// the video watched on a phone since) take its newer progress and resume second, so the
+    /// bar and where the video resumes are YouTube's latest, as on a freshly loaded card.
+    fn sync_youtube_progress(&mut self, history: &[Item]) {
+        for f in self.feeds.values_mut() {
+            let mut changed = false;
+            for c in f.cards.iter_mut() {
+                let Some(h) = history.iter().find(|h| h.id == c.item.id && h.progress.is_some()) else { continue };
+                if self.watched.contains(&c.item.id) || (c.item.progress, c.item.resume_secs) == (h.progress, h.resume_secs) {
+                    continue;
+                }
+                c.item.progress = h.progress;
+                c.item.resume_secs = h.resume_secs;
+                changed = true;
+            }
+            if changed {
+                f.gen += 1;
+            }
+        }
     }
 
     /// This TV's record changed (`resume`, the watched marks): the cards of `played` (the video
@@ -708,6 +737,8 @@ impl Store {
                     c.item.progress = p;
                     changed = true;
                 }
+                // YouTube's resume second is older than this TV's record now.
+                c.item.resume_secs = None;
             }
             if changed {
                 f.gen += 1;
@@ -1091,6 +1122,43 @@ mod tests {
         assert_eq!(youtube_part(&st.resume, &st.cards(&home)[2].item), None);
     }
 
+    #[test]
+    fn history_read_again_updates_older_cards() {
+        let mut st = Store::new(Settings::default());
+        let home = FeedKey::Section(Section::Home);
+        st.apply(&home, home_page(), false);
+        st.watched.set(&["c".into()], true, 1);
+        let fresh = |id: &str| Item { resume_secs: Some(1500), ..video(id, Some(62)) };
+        // Watched on a phone since Home loaded: "a" moved on; "c" is marked watched here.
+        st.set_continue_history(Some(vec![fresh("a"), fresh("c"), video("b", None)]));
+        let card = |id: &str| st.cards(&home).iter().find(|c| c.item.id == id).unwrap().item.clone();
+        assert_eq!((card("a").progress, card("a").resume_secs), (Some(62), Some(1500)));
+        assert_eq!(card("b").progress, None, "no progress in the history: left as it was");
+        assert_ne!(card("c").resume_secs, Some(1500), "marked as watched here: stays full");
+    }
+
+    #[test]
+    #[test]
+    fn resume_point_to_the_second() {
+        let mut st = Store::new(Settings::default());
+        let home = FeedKey::Section(Section::Home);
+        let card = |id: &str, secs: Option<u64>| Item { badge: Some("40:00".into()), resume_secs: secs, ..video(id, Some(41)) };
+        let shelf = Shelf { title: "Recommended".into(), items: vec![card("exact", Some(1000)), card("pct", None), card("past", Some(9999))], ..Default::default() };
+        st.apply(&home, Page { shelves: vec![shelf], ..Default::default() }, false);
+        assert_eq!(st.resume_point("exact"), Some(1_000_000), "YouTube's second");
+        assert_eq!(st.resume_point("pct"), Some(984_000), "41% of 40 minutes");
+        assert_eq!(st.resume_point("past"), Some(984_000), "a second past the end is not believed");
+        // YouTube's second counts even under 10% (only the percentage is ignored there).
+        let early = Item { badge: Some("40:00".into()), resume_secs: Some(90), ..video("early", Some(4)) };
+        st.apply(&FeedKey::Section(Section::History), Page { shelves: vec![Shelf { items: vec![early], ..Default::default() }], ..Default::default() }, false);
+        assert_eq!(st.resume_point("early"), Some(90_000));
+        // Played here since: the card stands for this TV's record, YouTube's second is older.
+        st.resume.set_position("exact", 1500, 2400);
+        st.refresh_local_progress(Some("exact"));
+        assert_eq!(st.resume_point("exact"), Some(1_488_000), "62% of 40 minutes, near this TV's 1500 s");
+    }
+
+    #[test]
     #[test]
     fn continue_watching_from_youtube_history() {
         let mut s = Settings::default();

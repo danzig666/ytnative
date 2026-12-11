@@ -327,6 +327,8 @@ pub enum YtFx {
 
 /// How many pages that failed for the network are kept to load again.
 const NET_RETRY_PAGES: usize = 6;
+/// Home kept longer than this loads again when the app is back in front (SmartTube: 3 hours).
+const HOME_STALE_MS: u32 = 3 * 60 * 60 * 1000;
 /// The video last selected in Subscriptions (#38), in the data folder.
 const SUBS_POSITION_FILE: &str = "subscriptions_position.txt";
 /// Pages of Subscriptions loaded at most to reach the remembered video (about 20 videos each).
@@ -533,6 +535,9 @@ pub struct AppRig {
     /// Pages that failed for the network and the screen that asked for each: loaded again when
     /// due (`Feed::retry_due`: the connection came back, or a while went by). The newest few.
     net_failed: Vec<(FeedKey, MachineId)>,
+    /// Home's last load (app time, ms) and the screen that asked for it: back in front after
+    /// [`HOME_STALE_MS`], Home loads again (SmartTube's `BrowsePresenter.refreshIfNeeded`).
+    home_loaded: Option<(u32, MachineId)>,
     /// Subscriptions loading on down to the remembered video: (its id, pages loaded for it).
     subs_restore: Option<(String, u32)>,
     next_req: u32,
@@ -687,6 +692,7 @@ impl AppRig {
             feeds_epoch: 0,
             account_epoch: 0,
             net_failed: Vec::new(),
+            home_loaded: None,
             subs_restore: None,
             next_req: 0,
             refused: Vec::new(),
@@ -1299,6 +1305,27 @@ impl AppRig {
 
     /// Reads the account's YouTube history for "Continue watching" (what was watched on other
     /// devices too), when that row is on and someone is signed in.
+    /// The app is in front again (`away`: it was in the background). Home kept for more than
+    /// [`HOME_STALE_MS`] loads again, as in SmartTube; otherwise, with "Continue watching" on, the
+    /// account's history is read again, so the row and the cards' progress (and where a video
+    /// resumes) catch up with what was watched on other devices meanwhile.
+    pub fn back_in_front(&mut self, away: bool) {
+        let Some((at, from)) = self.home_loaded.filter(|_| away) else { return };
+        let home = FeedKey::Section(Section::Home);
+        if self.store.feed(&home).is_none_or(|f| f.loading) {
+            return;
+        }
+        if self.now_ms.wrapping_sub(at) >= HOME_STALE_MS {
+            crate::log("home: loading again, back in front after a long time");
+            self.store.mark_loading(&home);
+            self.fetch_continue_history(from);
+            let epoch = self.feeds_epoch;
+            self.spawn(from, "feed", move |s| load_page(s, epoch, &home, None));
+        } else {
+            self.fetch_continue_history(from);
+        }
+    }
+
     fn fetch_continue_history(&mut self, from: MachineId) {
         if !self.store.settings.continue_watching_home {
             return;
@@ -1689,6 +1716,9 @@ impl AppRig {
                             self.refresh_accounts();
                         }
                         let before = if append { self.store.cards(&key).len() } else { 0 };
+                        if key == FeedKey::Section(Section::Home) && !append {
+                            self.home_loaded = Some((self.now_ms, addr.to));
+                        }
                         self.store.apply(&key, page, append);
                         crate::log(&format!("feed {key:?}: {} cards", self.store.cards(&key).len()));
                         let n = self.store.cards(&key).len();

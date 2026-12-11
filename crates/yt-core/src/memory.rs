@@ -265,7 +265,7 @@ impl PlayerMemory {
         if item.id.is_empty() {
             return;
         }
-        let it = crate::model::Item { menu: Vec::new(), progress: None, ..item.clone() };
+        let it = crate::model::Item { menu: Vec::new(), progress: None, resume_secs: None, ..item.clone() };
         self.videos.insert(&item.id, it, MAX_VIDEOS);
     }
 
