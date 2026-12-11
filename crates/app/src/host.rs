@@ -273,6 +273,9 @@ pub enum YtFx {
     /// The next Play of `video_id` starts at `ms` (a chapter picked on its info page).
     StartAt { video_id: String, ms: u64 },
     Load(FeedKey),
+    /// A feed's page opens / is gone (search results only: `Store::search_opened`).
+    FeedOpened(FeedKey),
+    FeedClosed(FeedKey),
     More(FeedKey),
     /// More videos of one row of a feed (rows continue to the right).
     MoreShelf { key: FeedKey, row: usize },
@@ -2974,6 +2977,8 @@ impl Rig<YtHost> for AppRig {
     fn timer(&mut self, _o: MachineId, _id: TimerId, _p: &CxParts<u32>, _fx: &mut Effects<'_, YtHost>) {}
     fn app_fx(&mut self, from: MachineId, fx: YtFx, _p: &CxParts<u32>, _out: &mut Effects<'_, YtHost>) {
         match fx {
+            YtFx::FeedOpened(key) => self.store.search_opened(&key),
+            YtFx::FeedClosed(key) => self.store.search_closed(&key),
             YtFx::Load(key @ FeedKey::Local(_)) => {
                 self.show_local(&key);
                 _out.invalidate(plx_machine::present::Provenance::Lifecycle);

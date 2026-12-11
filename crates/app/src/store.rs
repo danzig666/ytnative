@@ -150,6 +150,9 @@ impl Section {
     }
 }
 
+/// How many searches whose pages were left keep their cards ([`Store::search_opened`]).
+pub const SEARCHES_KEPT: usize = 4;
+
 /// What a grid of cards is showing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FeedKey {
@@ -296,6 +299,10 @@ pub struct Comments {
 
 #[derive(Default)]
 pub struct Store {
+    /// Search result pages open now (a count per search), and those left since, oldest first:
+    /// [`Store::search_opened`].
+    searches_open: HashMap<FeedKey, u32>,
+    searches_left: std::collections::VecDeque<FeedKey>,
     pub accounts: Vec<AccountRow>,
     /// Local channel groups: (id, title).
     pub groups: Vec<(String, String)>,
@@ -367,6 +374,42 @@ impl Store {
 
     pub fn feed(&self, k: &FeedKey) -> Option<&Feed> {
         self.feeds.get(k)
+    }
+
+    /// A search's results page opens. Every search is a feed of its own, and nothing but these
+    /// pages shows one: its cards are kept while a page of it is open and for the
+    /// [`SEARCHES_KEPT`] searches left last (a video started from one still finds its card), and
+    /// dropped after that. Without this every search of a long session stayed in memory, and in
+    /// every lookup by card.
+    pub fn search_opened(&mut self, k: &FeedKey) {
+        if matches!(k, FeedKey::Search { .. }) {
+            *self.searches_open.entry(k.clone()).or_default() += 1;
+            self.searches_left.retain(|l| l != k);
+        }
+    }
+
+    /// A search's results page is gone ([`Store::search_opened`]).
+    pub fn search_closed(&mut self, k: &FeedKey) {
+        let Some(n) = self.searches_open.get_mut(k) else { return };
+        *n -= 1;
+        if *n == 0 {
+            self.searches_open.remove(k);
+            self.search_left(k);
+        }
+    }
+
+    /// `k` is a search no page shows (left just now, or answered after its page was gone, which
+    /// makes its feed again): it joins the ones kept, and the oldest beyond those go.
+    fn search_left(&mut self, k: &FeedKey) {
+        if !matches!(k, FeedKey::Search { .. }) || self.searches_open.contains_key(k) || self.searches_left.contains(k) {
+            return;
+        }
+        self.searches_left.push_back(k.clone());
+        while self.searches_left.len() > SEARCHES_KEPT {
+            if let Some(old) = self.searches_left.pop_front() {
+                self.feeds.remove(&old);
+            }
+        }
     }
 
     pub fn cards(&self, k: &FeedKey) -> &[Card] {
@@ -476,6 +519,7 @@ impl Store {
         f.loading = false;
         f.error = None;
         f.gen += 1;
+        self.search_left(k);
     }
 
     /// Marks row `row` of feed `k` as loading more; returns its token when there is one to load.
@@ -583,6 +627,7 @@ impl Store {
         f.failed_at = now_ms;
         f.failed_gen = crate::net::online_gen();
         f.gen += 1;
+        self.search_left(k);
     }
 
     /// The channel name of a video's card, if any card shows it.
@@ -1181,6 +1226,53 @@ mod tests {
         // An answer for a row that is gone (the feed loaded again) is dropped.
         st.apply(&home, home_page(), false);
         assert_eq!(st.apply_shelf(&home, 1, "t1", vec![video("g", None)], None), 0..0);
+    }
+
+    #[test]
+    fn searches_left_long_ago_give_their_cards_back() {
+        let mut st = Store::new(Settings::default());
+        let key = |i: usize| FeedKey::Search { query: format!("q{i}"), params: None };
+        let page = |i: usize| Page { shelves: vec![Shelf { items: vec![video(&format!("v{i}"), None)], ..Default::default() }], ..Default::default() };
+        // A long session: each search opened, answered and left.
+        for i in 0..250 {
+            st.search_opened(&key(i));
+            st.mark_loading(&key(i));
+            st.apply(&key(i), page(i), false);
+            st.search_closed(&key(i));
+        }
+        assert_eq!(st.feeds.len(), SEARCHES_KEPT);
+        assert!(st.feed(&key(249)).is_some() && st.feed(&key(245)).is_none());
+        // One still open is kept however many come after it, also open twice and left once.
+        st.search_opened(&key(0));
+        st.search_opened(&key(0));
+        st.apply(&key(0), page(0), false);
+        st.search_closed(&key(0));
+        for i in 300..320 {
+            st.search_opened(&key(i));
+            st.apply(&key(i), page(i), false);
+            st.search_closed(&key(i));
+        }
+        assert_eq!(st.cards(&key(0)).len(), 1);
+        assert_eq!(st.feeds.len(), SEARCHES_KEPT + 1);
+        // Opened again: no longer one of those left.
+        st.search_opened(&key(319));
+        for i in 400..410 {
+            st.search_opened(&key(i));
+            st.apply(&key(i), page(i), false);
+            st.search_closed(&key(i));
+        }
+        assert!(st.feed(&key(319)).is_some());
+        // An answer that comes after its page is gone does not stay for good either.
+        for i in 500..520 {
+            st.apply(&key(i), page(i), false);
+            st.fail(&key(i + 100), "offline".into(), 0);
+        }
+        assert_eq!(st.feeds.len(), SEARCHES_KEPT + 2);
+        // Other feeds are never dropped this way.
+        let home = FeedKey::Section(Section::Home);
+        st.apply(&home, home_page(), false);
+        st.search_closed(&home);
+        assert!(st.feed(&home).is_some());
     }
 
     #[test]

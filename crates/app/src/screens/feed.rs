@@ -211,6 +211,14 @@ impl Machine<YtHost> for FeedScreen {
         if let Some(a) = super::common::press_commit_as_activate(ev, cx, |e| [SUB_BTN, PLAY_BTN, SHUFFLE_BTN].contains(&e)) {
             return self.step(&a, cx, fx);
         }
+        // A search's cards are kept while a page shows them (`Store::search_opened`).
+        if matches!(self.key, FeedKey::Search { .. }) {
+            match ev {
+                ScreenEvent::Mount => fx.push(Fx::App(YtFx::FeedOpened(self.key.clone()))),
+                ScreenEvent::Unmount => fx.push(Fx::App(YtFx::FeedClosed(self.key.clone()))),
+                _ => {}
+            }
+        }
         match ev {
             ScreenEvent::Mount => {
                 fx.push(Fx::App(YtFx::Load(self.key.clone())));
