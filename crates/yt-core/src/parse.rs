@@ -316,12 +316,12 @@ fn members_only(v: &Value) -> bool {
     }
 }
 
-/// Endpoint from any command object (`onSelectCommand`, `navigationEndpoint`, `innertubeCommand`).
 /// A watch command's start, to the second (YouTube's resume point on a partly watched card).
 fn start_secs(c: &Value) -> Option<u64> {
     c["watchEndpoint"]["startTimeSeconds"].as_u64().filter(|s| *s > 0)
 }
 
+/// Endpoint from any command object (`onSelectCommand`, `navigationEndpoint`, `innertubeCommand`).
 pub fn endpoint(c: &Value) -> Option<Endpoint> {
     if let Some(w) = c.get("watchEndpoint") {
         return Some(Endpoint::Watch {

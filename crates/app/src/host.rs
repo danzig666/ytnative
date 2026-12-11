@@ -1303,8 +1303,6 @@ impl AppRig {
         job
     }
 
-    /// Reads the account's YouTube history for "Continue watching" (what was watched on other
-    /// devices too), when that row is on and someone is signed in.
     /// The app is in front again (`away`: it was in the background). Home kept for more than
     /// [`HOME_STALE_MS`] loads again, as in SmartTube; otherwise, with "Continue watching" on, the
     /// account's history is read again, so the row and the cards' progress (and where a video
@@ -1326,6 +1324,8 @@ impl AppRig {
         }
     }
 
+    /// Reads the account's YouTube history for "Continue watching" (what was watched on other
+    /// devices too), when that row is on and someone is signed in.
     fn fetch_continue_history(&mut self, from: MachineId) {
         if !self.store.settings.continue_watching_home {
             return;

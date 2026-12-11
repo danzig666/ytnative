@@ -1138,7 +1138,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn resume_point_to_the_second() {
         let mut st = Store::new(Settings::default());
         let home = FeedKey::Section(Section::Home);
@@ -1158,7 +1157,6 @@ mod tests {
         assert_eq!(st.resume_point("exact"), Some(1_488_000), "62% of 40 minutes, near this TV's 1500 s");
     }
 
-    #[test]
     #[test]
     fn continue_watching_from_youtube_history() {
         let mut s = Settings::default();
