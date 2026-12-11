@@ -489,16 +489,23 @@ impl Store {
         Some(t)
     }
 
-    /// The next items of row `row` (asked with `token`): inserted at the row's end, later rows
-    /// shifted. Returns the range of the new cards. A stale answer (the feed reloaded, the row
-    /// moved on) is dropped.
+    /// The row of feed `k` that asked for more with `token`. It was row `row` then, but rows move
+    /// while the answer is on its way (Home's "Continue watching" row comes and goes above them,
+    /// [`Store::refresh_continue_row`]): the token says which row it is, wherever it stands now.
+    fn shelf_asking(&self, k: &FeedKey, row: usize, token: &str) -> Option<usize> {
+        let rows = &self.feeds.get(k)?.shelves;
+        let asks = |r: &Row| r.continuation.as_deref() == Some(token);
+        rows.iter().position(|r| r.loading && asks(r)).or_else(|| rows.get(row).filter(|r| asks(r)).map(|_| row))
+    }
+
+    /// The next items of the row that asked with `token` (row `row` then): inserted at the row's
+    /// end, later rows shifted. Returns the range of the new cards. A stale answer (the feed
+    /// reloaded, the row moved on) is dropped.
     pub fn apply_shelf(&mut self, k: &FeedKey, row: usize, token: &str, items: Vec<Item>, next: Option<String>) -> std::ops::Range<usize> {
         let filter = Filter::from(&self.settings, k);
-        let Some(f) = self.feeds.get(k) else { return 0..0 };
-        let Some(r) = f.shelves.get(row) else { return 0..0 };
-        if r.continuation.as_deref() != Some(token) {
-            return 0..0;
-        }
+        let Some(row) = self.shelf_asking(k, row, token) else { return 0..0 };
+        let f = &self.feeds[k];
+        let r = &f.shelves[row];
         let seen: std::collections::HashSet<String> = f.cards[r.range.clone()].iter().map(|c| c.item.id.clone()).collect();
         let at = r.range.end;
         let mut fresh = Vec::new();
@@ -559,8 +566,10 @@ impl Store {
         }
     }
 
-    /// Loading more of row `row` failed: it stops asking (until the feed reloads).
-    pub fn fail_shelf(&mut self, k: &FeedKey, row: usize) {
+    /// Loading more of the row that asked with `token` (row `row` then) failed: it stops asking
+    /// (until the feed reloads). No other row is touched, whatever stands at `row` now.
+    pub fn fail_shelf(&mut self, k: &FeedKey, row: usize, token: &str) {
+        let Some(row) = self.shelf_asking(k, row, token) else { return };
         if let Some(r) = self.feeds.get_mut(k).and_then(|f| f.shelves.get_mut(row)) {
             r.loading = false;
             r.continuation = None;
@@ -1129,6 +1138,49 @@ mod tests {
         st.refresh_continue_row();
         assert_eq!(ids(&st, 0), ["e"]);
         assert_eq!(ids(&st, 2), ["d", "e"]);
+    }
+
+    #[test]
+    fn more_of_a_row_goes_to_the_row_that_asked_wherever_it_stands_now() {
+        let mut s = Settings::default();
+        s.continue_watching_home = true;
+        let home = FeedKey::Section(Section::Home);
+        let rows = || {
+            let mut page = home_page();
+            page.shelves[0].continuation = Some("t0".into());
+            page.shelves[1].continuation = Some("t1".into());
+            page
+        };
+        // "Continue watching" comes in above the rows while the first one loads more.
+        let mut st = Store::new(s.clone());
+        st.apply(&home, rows(), false);
+        assert_eq!(st.begin_shelf(&home, 0).as_deref(), Some("t0"));
+        st.resume.remember_video(&video("x", None));
+        st.resume.set_position("x", 100, 1000);
+        st.refresh_local_progress(None);
+        assert_eq!(ids(&st, 0), ["x"]);
+        let added = st.apply_shelf(&home, 0, "t0", vec![video("f", None)], None);
+        assert_eq!(added.len(), 1);
+        assert_eq!(ids(&st, 1), ["a", "b", "c", "f"]);
+        assert_eq!(ids(&st, 2), ["d", "e"]);
+        let f = st.feed(&home).unwrap();
+        assert!(!f.shelves[1].loading && f.shelves[1].continuation.is_none());
+        assert_eq!(f.shelves[2].continuation.as_deref(), Some("t1"));
+
+        // The same, and the load fails: the row that asked stops asking, not its neighbour.
+        let mut st = Store::new(s);
+        st.apply(&home, rows(), false);
+        assert_eq!(st.begin_shelf(&home, 1).as_deref(), Some("t1"));
+        st.resume.remember_video(&video("x", None));
+        st.resume.set_position("x", 100, 1000);
+        st.refresh_local_progress(None);
+        st.fail_shelf(&home, 1, "t1");
+        let f = st.feed(&home).unwrap();
+        assert_eq!(f.shelves[1].continuation.as_deref(), Some("t0"), "the first row can still load more");
+        assert!(f.shelves[2].continuation.is_none() && !f.shelves[2].loading);
+        // An answer for a row that is gone (the feed loaded again) is dropped.
+        st.apply(&home, home_page(), false);
+        assert_eq!(st.apply_shelf(&home, 1, "t1", vec![video("g", None)], None), 0..0);
     }
 
     #[test]

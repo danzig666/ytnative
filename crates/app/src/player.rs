@@ -255,6 +255,35 @@ pub struct Player {
     leveller: crate::loudness::Leveller,
 }
 
+/// A worker's result goes into `slot` only while its start is still the current one (`live`),
+/// checked with the slot held: `stop` bumps the number before it empties the slot, so a worker
+/// left behind either finds the number moved on, or what it put there is taken out by that
+/// stop. Checked before taking the slot, it could pass, wait for the slot while a stop and the
+/// next start's worker went by, and then write over the newer result.
+#[cfg_attr(windows, allow(dead_code))]
+fn publish<T>(slot: &Mutex<Option<T>>, live: &dyn Fn() -> bool, v: T) -> bool {
+    let mut s = slot.lock().unwrap();
+    if !live() {
+        return false;
+    }
+    *s = Some(v);
+    true
+}
+
+/// Engine A's manifests of earlier starts (`play-N.mpd`, `live-N.m3u8`; each start writes its
+/// own, so a worker left behind cannot write over the one a newer start is loading, and the
+/// one-name files of earlier versions). Main thread, once the pipeline before is told to go.
+#[cfg(not(windows))]
+fn remove_manifests() {
+    for e in std::fs::read_dir("/tmp/ytnative").into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = |stem: &str, ext: &str| name.strip_prefix(stem).and_then(|r| r.strip_suffix(ext)).is_some_and(|n| n.is_empty() || n.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+        if ours("play", ".mpd") || ours("live", ".m3u8") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(not(windows))]
 struct Handoff {
     gen: u64,
@@ -341,6 +370,8 @@ impl Player {
     ) {
         let refused = matches!(&self.status.lock().unwrap().phase, Phase::Failed(e) if e.contains("HTTP 403") || e.contains("HTTP 410"));
         self.stop();
+        #[cfg(not(windows))]
+        remove_manifests();
         if refused {
             // Reset on the worker: the session lock can be held across a network call.
             crate::log("player: the last video's stream was refused; starting from a fresh session");
@@ -741,10 +772,9 @@ fn run(
     if let Some((fp, prefer, slot)) = feed.filter(|_| audio_mpd.is_none()) {
         if wants_feed(&resolved, &fp, prefer, window_id.is_none()) {
             crate::log("player: handing the video to engine B (Feed)");
-            if !live() {
+            if !publish(&slot, live, Handoff { gen, session: session.clone(), video_id: video_id.to_string(), resolved, start_ms }) {
                 return Ok(false);
             }
-            *slot.lock().unwrap() = Some(Handoff { gen, session: session.clone(), video_id: video_id.to_string(), resolved, start_ms });
             plx_machine::present::wake_from_worker();
             // Let the main thread start it before the extras land in the shared status.
             for _ in 0..60 {
@@ -784,8 +814,8 @@ fn run(
         if !set_formats(crate::video_details::Formats::from_mpd(crate::video_details::Engine::System, &mpd)) {
             return Ok(false);
         }
-        let path = "/tmp/ytnative/play.mpd";
-        std::fs::write(path, mpd)?;
+        let path = format!("/tmp/ytnative/play-{gen}.mpd");
+        std::fs::write(&path, mpd)?;
         crate::log("player: audio only (a manifest without video)");
         path
     } else if resolved.is_live || resolved.adaptive.iter().all(|f| f["initRange"].is_null()) {
@@ -802,8 +832,8 @@ fn run(
         if !set_formats(crate::video_details::Formats { engine: crate::video_details::Engine::System, ..Default::default() }) {
             return Ok(false);
         }
-        let path = "/tmp/ytnative/live.m3u8";
-        std::fs::write(path, master)?;
+        let path = format!("/tmp/ytnative/live-{gen}.m3u8");
+        std::fs::write(&path, master)?;
         crate::log("player: live stream via HLS");
         path
     } else {
@@ -811,8 +841,8 @@ fn run(
         if !set_formats(crate::video_details::Formats::from_mpd(crate::video_details::Engine::System, &mpd)) {
             return Ok(false);
         }
-        let path = "/tmp/ytnative/play.mpd";
-        std::fs::write(path, mpd)?;
+        let path = format!("/tmp/ytnative/play-{gen}.mpd");
+        std::fs::write(&path, mpd)?;
         path
     };
 
@@ -1288,5 +1318,38 @@ mod seek_hold_tests {
         let mut s = Status { phase: Phase::Playing, live: true, position_ms: 599_900, duration_ms: 600_000, ..Default::default() };
         s.report_paused();
         assert_eq!(s.phase, Phase::Paused);
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::publish;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn a_worker_left_behind_does_not_write_over_the_next_starts_result() {
+        let gen = Arc::new(AtomicU64::new(1));
+        let slot: Arc<Mutex<Option<u64>>> = Default::default();
+        // The first start's worker is about to publish when the slot is busy; meanwhile the
+        // player stops (the number moves on, the slot is emptied) and the next start publishes.
+        let held = slot.lock().unwrap();
+        let ready = Arc::new(Barrier::new(2));
+        let old = {
+            let (gen, slot, ready) = (gen.clone(), slot.clone(), ready.clone());
+            std::thread::spawn(move || {
+                ready.wait();
+                publish(&slot, &|| gen.load(SeqCst) == 1, 1)
+            })
+        };
+        ready.wait();
+        gen.store(2, SeqCst);
+        drop(held);
+        assert!(!old.join().unwrap(), "its start is no longer the current one");
+        assert!(publish(&slot, &|| gen.load(SeqCst) == 2, 2));
+        assert_eq!(*slot.lock().unwrap(), Some(2));
+        // And one that publishes just before a stop is taken out by that stop.
+        assert!(publish(&slot, &|| true, 3));
+        assert_eq!(slot.lock().unwrap().take(), Some(3));
     }
 }

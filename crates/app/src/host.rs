@@ -433,7 +433,8 @@ type Job = Box<dyn FnOnce(&Mutex<Option<yt_core::session::Session>>) -> Work + S
 
 /// Results workers post back to the main thread.
 enum Work {
-    Toast { msg: String, accounts_changed: bool },
+    /// `restored`: the action wrote the app's files from a backup (or tried to).
+    Toast { msg: String, accounts_changed: bool, restored: bool },
     /// These three lead with `AppRig::account_epoch` when asked: another account's are dropped.
     ChannelInfo(u64, String, Option<bool>),
     Playlists(u64, String, Vec<yt_core::actions::PlaylistOption>),
@@ -795,6 +796,20 @@ impl AppRig {
         self.forget_account();
         self.refresh_accounts();
         crate::recommended::account_changed(self.now_ms);
+    }
+
+    /// A backup was restored over the app's files: what the app holds of them in memory is read
+    /// again, so the next save (a setting changed, a video's position) writes the restored
+    /// content back, not what was there before it. The restart the message asks for does the
+    /// rest (the language, the keyboard choice and whatever else is set up once at the start).
+    fn reload_restored(&mut self) {
+        self.store.settings = Settings::load();
+        // A channel's own subtitle choice in force goes with the settings it was laid over.
+        self.subs_global = None;
+        self.store.local = yt_core::local_playlists::Store::load();
+        self.store.resume = yt_core::memory::PlayerMemory::load();
+        self.local_feeds();
+        self.refresh_groups();
     }
 
     fn forget_account(&mut self) {
@@ -1690,11 +1705,14 @@ impl AppRig {
                     }
                     Err(e) => {
                         crate::log(&format!("feed {key:?} row {row} more failed: {e}"));
-                        self.store.fail_shelf(&key, row);
+                        self.store.fail_shelf(&key, row, &token);
                     }
                 },
-                Work::Toast { msg, accounts_changed } => {
+                Work::Toast { msg, accounts_changed, restored } => {
                     self.store.toast(msg, now_ms);
+                    if restored {
+                        self.reload_restored();
+                    }
                     self.refresh_groups();
                     if accounts_changed {
                         self.account_changed();
@@ -2717,8 +2735,9 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
         UserAction::Restore => (|| {
             let mut dirs = yt_core::backup::usb_dirs();
             dirs.push(yt_core::paths::data_file("backups"));
-            let latest = dirs.iter().flat_map(|d| yt_core::backup::list_backups(d)).next().ok_or_else(|| anyhow::anyhow!("no backup found"))?;
-            let r = yt_core::backup::restore_from(&latest.path, Default::default())?;
+            // The newest that reads back, whichever drive it is on.
+            let (latest, bundle) = yt_core::backup::latest_backup(&dirs).ok_or_else(|| anyhow::anyhow!("no backup found"))?;
+            let r = yt_core::backup::restore(&bundle, Default::default())?;
             Ok::<_, anyhow::Error>(crate::i18n::tr("Restored {} files from {} (restart the app)").replacen("{}", &r.restored.len().to_string(), 1).replacen("{}", &latest.name, 1))
         })(),
         UserAction::ClearSearchHistory => yt_core::search_history::clear().map(|_| "Search history cleared".to_string()),
@@ -3316,9 +3335,10 @@ impl Rig<YtHost> for AppRig {
                     }
                     _ => {}
                 }
+                let restored = matches!(action, UserAction::Restore);
                 self.spawn(from, "action", move |s| {
                     let (r, changed) = run_action(s, &action);
-                    Work::Toast { msg: r, accounts_changed: changed }
+                    Work::Toast { msg: r, accounts_changed: changed, restored }
                 });
             }
             YtFx::LoadComments { key, continuation, append } => {

@@ -307,15 +307,42 @@ pub fn load_queue() -> Vec<Video> {
 pub fn save_queue(q: &[Video]) -> Result<()> {
     let path = crate::paths::data_file(QUEUE_FILE_NAME);
     if q.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
+        return forget_queue(&path, |p| std::fs::remove_file(p));
     }
     crate::fsutil::save_json(&path, &q)
+}
+
+/// The kept queue is emptied: its file goes. Where the app may write its files but not remove
+/// them (a folder it can no longer change, issue #13), the file is left holding an empty queue
+/// instead, or the videos cleared would be back at the next start.
+fn forget_queue(path: &std::path::Path, remove: impl Fn(&std::path::Path) -> std::io::Result<()>) -> Result<()> {
+    match remove(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => crate::fsutil::save_json(path, &Vec::<Video>::new()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleared_queue_stays_empty_where_its_file_cannot_be_removed() {
+        let dir = crate::fsutil::temp_dir("queue-clear");
+        let path = dir.join(QUEUE_FILE_NAME);
+        let kept = || crate::fsutil::load_json_or_default::<Vec<Video>>(&path);
+        crate::fsutil::save_json(&path, &vec![Video::new("vid1")]).unwrap();
+        assert_eq!(kept().len(), 1);
+        let denied = |_: &std::path::Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        forget_queue(&path, denied).unwrap();
+        assert!(path.exists() && kept().is_empty());
+        // Where it can be removed it is, and a file that is not there is no failure.
+        forget_queue(&path, |p| std::fs::remove_file(p)).unwrap();
+        assert!(!path.exists());
+        forget_queue(&path, |p| std::fs::remove_file(p)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn v(id: &str) -> Video {
         Video { video_id: id.into(), title: format!("Title {id}"), channel: "Channel".into(), duration_secs: 75, thumbnail: None }

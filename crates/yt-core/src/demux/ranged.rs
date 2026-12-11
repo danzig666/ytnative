@@ -134,12 +134,33 @@ fn fetch_once(http: &reqwest::blocking::Client, url: &str, user_agent: &str, sta
     if st.as_u16() == 200 && start > 0 {
         bail!("server ignored the Range header");
     }
+    // The part sent is the part asked for: bytes from another offset would go to the demuxer as
+    // this segment's.
+    if st.as_u16() == 206 {
+        let header = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+        check_content_range(header, start, end)?;
+    }
     // Read at most the asked-for bytes: a server answering 200 with the whole file must not
     // pull hundreds of MB into memory.
     let want = end + 1 - start;
     let mut out = Vec::with_capacity(want.min(MAX_RANGE) as usize);
     (&mut resp).take(want).read_to_end(&mut out).context("range body")?;
     Ok(out)
+}
+
+/// A 206 answer's `Content-Range` against the range asked for (`start..=end`): it must begin at
+/// `start` and may not reach past `end` (ending sooner is the end of the file). An answer
+/// without the header, or with one that does not read, is taken as before.
+fn check_content_range(header: Option<&str>, start: u64, end: u64) -> Result<()> {
+    let Some(h) = header else { return Ok(()) };
+    let Some((from, to)) = h.trim().strip_prefix("bytes").map(|r| r.trim_start_matches(['=', ' '])).and_then(|r| r.split('/').next()).and_then(|r| r.split_once('-')) else {
+        return Ok(());
+    };
+    let (Ok(from), Ok(to)) = (from.trim().parse::<u64>(), to.trim().parse::<u64>()) else { return Ok(()) };
+    if from != start || to > end || to < from {
+        bail!("range {start}-{end}: the server sent bytes {from}-{to}");
+    }
+    Ok(())
 }
 
 /// The error of a segment fetch given up by its `abort` check (see
@@ -291,6 +312,47 @@ impl RangedTrack {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[test]
+    fn the_part_sent_must_be_the_part_asked_for() {
+        assert!(check_content_range(Some("bytes 4-7/8"), 4, 7).is_ok());
+        assert!(check_content_range(Some("bytes 4-5/6"), 4, 7).is_ok(), "the end of the file");
+        assert!(check_content_range(Some("bytes 4-7/*"), 4, 7).is_ok());
+        assert!(check_content_range(Some("bytes 0-3/8"), 4, 7).is_err(), "another offset");
+        assert!(check_content_range(Some("bytes 4-9/10"), 4, 7).is_err(), "more than asked");
+        // No header, or one that does not read: as before.
+        assert!(check_content_range(None, 4, 7).is_ok());
+        assert!(check_content_range(Some("items 4-7/8"), 4, 7).is_ok());
+        assert!(check_content_range(Some("bytes */8"), 4, 7).is_ok());
+    }
+
+    /// A server on this machine that answers every request with `head` and `body`.
+    fn serve(head: &'static str, body: &'static [u8]) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = c.write_all(body);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn bytes_from_another_offset_are_refused() {
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let wrong = serve("206 Partial Content\r\nContent-Range: bytes 0-3/8", b"ABCD");
+        assert!(fetch_once(&http, &wrong, "test", 4, 7).is_err());
+        let right = serve("206 Partial Content\r\nContent-Range: bytes 4-7/8", b"EFGH");
+        assert_eq!(fetch_once(&http, &right, "test", 4, 7).unwrap(), b"EFGH");
+        // The whole file for a range from its start is still taken, cut to what was asked.
+        let whole = serve("200 OK", b"ABCDEFGH");
+        assert_eq!(fetch_once(&http, &whole, "test", 0, 3).unwrap(), b"ABCD");
+    }
 
     fn covers(at: u64, end: u64) {
         let mut a = at;
