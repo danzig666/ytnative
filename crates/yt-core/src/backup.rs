@@ -67,25 +67,33 @@ impl Bundle {
     }
 }
 
-/// Collects the app files from `data_dir`. Missing files are skipped; a file that is not valid
-/// JSON is an error (better to notice than to silently drop it).
+/// Collects the app files from `data_dir`. A file that is not there is skipped (nothing was saved
+/// to it yet); one that is there and cannot be read, is not valid JSON or would not restore
+/// ([`validate`]) is an error: better to notice than to keep a backup with that file missing or
+/// one that cannot be read back.
 pub fn create_bundle_from(data_dir: &Path, opts: BackupOptions) -> Result<Bundle> {
     let mut files = BTreeMap::new();
     let names = FILES.iter().copied().chain(opts.include_accounts.then_some(ACCOUNTS_FILE));
     for name in names {
         let p = data_dir.join(name);
-        let Ok(raw) = std::fs::read(&p) else { continue };
+        let raw = match std::fs::read(&p) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {name}")),
+        };
         let v: Value = serde_json::from_slice(&raw).with_context(|| format!("{name} is not valid JSON"))?;
         files.insert(name.to_string(), v);
     }
-    Ok(Bundle {
+    let b = Bundle {
         format: FORMAT.into(),
         version: BACKUP_VERSION,
         created_at: crate::fsutil::now_secs(),
         app_version: env!("CARGO_PKG_VERSION").into(),
         contains_sign_in_tokens: files.contains_key(ACCOUNTS_FILE),
         files,
-    })
+    };
+    validate(&b)?;
+    Ok(b)
 }
 
 /// [`create_bundle_from`] the data dir.
@@ -173,26 +181,62 @@ pub struct RestoreReport {
 }
 
 /// Writes the bundle's files into `data_dir`, each atomically. The bundle is validated first, so
-/// nothing is written from a bad bundle. The app should reload its state (or restart) afterwards.
+/// nothing is written from a bad bundle; and all of it is restored or none: when a file cannot be
+/// written, those written before it get their earlier content back (kept in memory meanwhile; a
+/// staging folder is no use where the app may not add files, issue #13). The app should reload
+/// its state (or restart) afterwards.
 pub fn restore_into(data_dir: &Path, b: &Bundle, opts: RestoreOptions) -> Result<RestoreReport> {
     validate(b)?;
     let mut r = RestoreReport::default();
+    let mut todo = Vec::new();
     for (name, v) in &b.files {
         if name == ACCOUNTS_FILE && !opts.include_accounts {
             r.skipped.push(name.clone());
-            continue;
-        }
-        // accounts.json is written under the accounts lock, so a token refresh saving at the same
-        // moment cannot write the old accounts back over the restored ones.
-        let accounts = (name == ACCOUNTS_FILE).then(crate::accounts::lock);
-        let bytes = serde_json::to_vec_pretty(v)?;
-        if accounts.is_some() {
-            crate::fsutil::write_private(&data_dir.join(name), &bytes)?;
         } else {
-            crate::fsutil::write_atomic(&data_dir.join(name), &bytes)?;
+            todo.push((name, serde_json::to_vec_pretty(v)?));
         }
-        r.restored.push(name.clone());
     }
+    // accounts.json is written under the accounts lock, so a token refresh saving at the same
+    // moment cannot write the old accounts back over the restored ones.
+    let _accounts = todo.iter().any(|(n, _)| *n == ACCOUNTS_FILE).then(crate::accounts::lock);
+    let put = |name: &str, bytes: &[u8]| {
+        if name == ACCOUNTS_FILE {
+            crate::fsutil::write_private(&data_dir.join(name), bytes)
+        } else {
+            crate::fsutil::write_atomic(&data_dir.join(name), bytes)
+        }
+    };
+    // What each file held before it was replaced (None: it was not there).
+    let mut before: Vec<(&str, Option<Vec<u8>>)> = Vec::new();
+    for (name, bytes) in &todo {
+        let step = match std::fs::read(data_dir.join(name)) {
+            Ok(old) => Ok(Some(old)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("reading the current {name}"))),
+        }
+        .and_then(|old| put(name, bytes).map(|_| old));
+        match step {
+            Ok(old) => before.push((name.as_str(), old)),
+            Err(e) => {
+                let mut left = Vec::new();
+                for (name, old) in before.iter().rev() {
+                    let back = match old {
+                        Some(bytes) => put(name, bytes),
+                        None => std::fs::remove_file(data_dir.join(name)).map_err(Into::into),
+                    };
+                    if back.is_err() {
+                        left.push(*name);
+                    }
+                }
+                return Err(if left.is_empty() {
+                    e.context("nothing was restored")
+                } else {
+                    e.context(format!("the restore stopped part way; already replaced: {}", left.join(", ")))
+                });
+            }
+        }
+    }
+    r.restored = todo.into_iter().map(|(n, _)| n.clone()).collect();
     crate::bell_channels::reload();
     Ok(r)
 }
@@ -238,6 +282,38 @@ pub fn list_backups(dir: &Path) -> Vec<BackupInfo> {
     v
 }
 
+/// The same-second counter of a name this module made ([`file_name`], or with "-N" after it);
+/// `None` for any other name, whatever it starts with: such a file is not this app's to delete.
+fn generated(name: &str) -> Option<u64> {
+    let stem = name.strip_prefix(NAME_PREFIX)?.strip_suffix(".json")?;
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = stem.split('-');
+    let (date, time, counter) = (parts.next()?, parts.next()?, parts.next());
+    if parts.next().is_some() || !digits(date, 8) || !digits(time, 6) {
+        return None;
+    }
+    match counter {
+        None => Some(0),
+        Some(c) if !c.is_empty() && c.len() <= 9 && c.bytes().all(|b| b.is_ascii_digit()) => c.parse().ok(),
+        Some(_) => None,
+    }
+}
+
+/// The newest backup that reads back, across `dirs` (several USB drives, the app's own folder):
+/// by when its bundle was made, then its same-second counter; of equals, the first found. Files
+/// that do not read as a bundle are passed over, whatever their names say.
+pub fn latest_backup(dirs: &[PathBuf]) -> Option<(BackupInfo, Bundle)> {
+    let mut best: Option<((u64, u64), BackupInfo, Bundle)> = None;
+    for info in dirs.iter().flat_map(|d| list_backups(d)) {
+        let Ok(b) = read_bundle(&info.path) else { continue };
+        let key = (b.created_at, generated(&info.name).unwrap_or(0));
+        if best.as_ref().is_none_or(|(k, ..)| key > *k) {
+            best = Some((key, info, b));
+        }
+    }
+    best.map(|(_, info, b)| (info, b))
+}
+
 /// (timestamp, same-second counter) of a backup name, so "...-120000-10" sorts after
 /// "...-120000-2", which sorts after "...-120000".
 fn sort_key(name: &str) -> (String, u64) {
@@ -251,6 +327,11 @@ fn sort_key(name: &str) -> (String, u64) {
 
 /// Writes a new timestamped bundle of `data_dir` into `dir` and deletes the oldest ones so at most
 /// `keep` remain. Returns the new file's path.
+///
+/// An old backup goes only once the new one reads back from where it was written, and only if
+/// it is this app's: a name this module made ([`generated`]) on a regular file that reads as a
+/// bundle. `dir` may be the top of a USB stick, where other files have every right to a similar
+/// name; and a file that does not read as a bundle does not count as a copy kept.
 pub fn auto_backup_from(data_dir: &Path, dir: &Path, keep: usize, opts: BackupOptions) -> Result<PathBuf> {
     let b = create_bundle_from(data_dir, opts)?;
     let mut path = dir.join(file_name(b.created_at));
@@ -260,9 +341,14 @@ pub fn auto_backup_from(data_dir: &Path, dir: &Path, keep: usize, opts: BackupOp
         n += 1;
     }
     write_bundle(&path, &b)?;
+    if let Err(e) = read_bundle(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e.context("the backup written does not read back; the earlier ones are kept"));
+    }
     // The new file is never deleted, even when it sorts as the oldest (a TV clock that is wrong
     // before the network time arrives): it is the only copy of the current data.
-    let others = list_backups(dir).into_iter().filter(|o| o.path != path);
+    let ours = |o: &BackupInfo| generated(&o.name).is_some() && o.path.symlink_metadata().is_ok_and(|m| m.is_file()) && read_bundle(&o.path).is_ok();
+    let others = list_backups(dir).into_iter().filter(|o| o.path != path && ours(o));
     for old in others.skip(keep.max(1) - 1) {
         let _ = std::fs::remove_file(old.path);
     }
@@ -323,6 +409,119 @@ mod tests {
         h.save().unwrap();
         std::fs::write(dir.join(ACCOUNTS_FILE), r#"{"current":"a","accounts":[]}"#).unwrap();
         std::fs::write(dir.join("unrelated.json"), "{}").unwrap();
+    }
+
+    /// A bundle as an earlier backup left it, made at `created_at`.
+    fn old_bundle(created_at: u64) -> Vec<u8> {
+        let mut files = BTreeMap::new();
+        files.insert("settings.json".to_string(), json!({"speed": 1.0}));
+        to_bytes(&Bundle { format: FORMAT.into(), version: 1, created_at, app_version: "x".into(), contains_sign_in_tokens: false, files }).unwrap()
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_stops_the_backup() {
+        let src = crate::fsutil::temp_dir("backup-unreadable");
+        seed(&src);
+        // Not there: left out, as on a first run.
+        std::fs::remove_file(src.join(crate::search_history::FILE_NAME)).unwrap();
+        assert!(!create_bundle_from(&src, BackupOptions::default()).unwrap().files.contains_key(crate::search_history::FILE_NAME));
+        // There, but not to be read (a folder in its place): no backup without it.
+        std::fs::remove_file(src.join("settings.json")).unwrap();
+        std::fs::create_dir(src.join("settings.json")).unwrap();
+        let e = create_bundle_from(&src, BackupOptions::default()).unwrap_err();
+        assert!(format!("{e:#}").contains("settings.json"), "{e:#}");
+        std::fs::remove_dir_all(src).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_would_not_restore_is_not_made_and_evicts_nothing() {
+        let src = crate::fsutil::temp_dir("backup-invalid-src");
+        let out = crate::fsutil::temp_dir("backup-invalid-out");
+        seed(&src);
+        let good = auto_backup_from(&src, &out, 5, BackupOptions::default()).unwrap();
+        // Valid JSON, but nothing the restore takes.
+        std::fs::write(src.join("settings.json"), "[1, 2]").unwrap();
+        for _ in 0..6 {
+            assert!(auto_backup_from(&src, &out, 5, BackupOptions::default()).is_err());
+        }
+        assert!(read_bundle(&good).is_ok(), "the good copy is still there");
+        assert_eq!(list_backups(&out).len(), 1);
+        std::fs::remove_dir_all(src).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn rotation_deletes_only_this_apps_backups() {
+        let src = crate::fsutil::temp_dir("backup-own-src");
+        let out = crate::fsutil::temp_dir("backup-own-out");
+        seed(&src);
+        // Someone's notes, a name that only looks like ours, a folder, and a file with our name
+        // that is not a bundle: none is the app's to delete, and none counts as a copy kept.
+        let theirs = ["ytnative-backup-000-notes.json", "ytnative-backup-20200101-000000-x.json", "ytnative-backup-2020-01-01.json", "ytnative-backup-20200101-000000.json"];
+        for n in theirs {
+            std::fs::write(out.join(n), "my notes").unwrap();
+        }
+        std::fs::create_dir(out.join("ytnative-backup-20190101-000000.json")).unwrap();
+        // Ours from earlier, with counters past 9.
+        for n in ["20210101-000000", "20210101-000000-2", "20210101-000000-10"] {
+            std::fs::write(out.join(format!("{NAME_PREFIX}{n}.json")), old_bundle(1)).unwrap();
+        }
+        for _ in 0..5 {
+            auto_backup_from(&src, &out, 2, BackupOptions::default()).unwrap();
+        }
+        for n in theirs {
+            assert_eq!(std::fs::read(out.join(n)).unwrap(), b"my notes", "{n}");
+        }
+        assert!(out.join("ytnative-backup-20190101-000000.json").is_dir());
+        let bundles = list_backups(&out).into_iter().filter(|b| read_bundle(&b.path).is_ok()).count();
+        assert_eq!(bundles, 2);
+        assert!(!out.join(format!("{NAME_PREFIX}20210101-000000-10.json")).exists());
+        assert_eq!((generated("ytnative-backup-20210101-000000.json"), generated("ytnative-backup-20210101-000000-10.json")), (Some(0), Some(10)));
+        assert_eq!(generated("ytnative-backup-20210101-000000-.json"), None);
+        assert_eq!(generated("backup-20210101-000000.json"), None);
+        std::fs::remove_dir_all(src).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn a_restore_that_fails_leaves_what_was_there() {
+        let d = crate::fsutil::temp_dir("backup-rollback");
+        let history = d.join(crate::search_history::FILE_NAME);
+        let groups = d.join(crate::channel_groups::FILE_NAME);
+        std::fs::write(&history, br#"{"queries":["mine"]}"#).unwrap();
+        let was = std::fs::read(&history).unwrap();
+        // settings.json cannot be written: a folder is in its place.
+        std::fs::create_dir(d.join("settings.json")).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(crate::channel_groups::FILE_NAME.to_string(), json!({}));
+        files.insert(crate::search_history::FILE_NAME.to_string(), json!({}));
+        files.insert("settings.json".to_string(), json!({"speed": 2.0}));
+        let b = Bundle { format: FORMAT.into(), version: 1, created_at: 0, app_version: "x".into(), contains_sign_in_tokens: false, files };
+        let e = restore_into(&d, &b, RestoreOptions::default()).unwrap_err();
+        assert!(format!("{e:#}").contains("nothing was restored"), "{e:#}");
+        assert_eq!(std::fs::read(&history).unwrap(), was, "replaced before the failure, put back after it");
+        assert!(!groups.exists(), "a file that was not there is not left behind");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_latest_backup_is_the_newest_on_any_drive() {
+        let (a, b) = (crate::fsutil::temp_dir("backup-latest-a"), crate::fsutil::temp_dir("backup-latest-b"));
+        let jan25 = 1_736_000_000;
+        let jan26 = 1_767_500_000;
+        std::fs::write(a.join(file_name(jan25)), old_bundle(jan25)).unwrap();
+        std::fs::write(b.join(file_name(jan26)), old_bundle(jan26)).unwrap();
+        // Newer by its name, but not a bundle: passed over.
+        std::fs::write(a.join("ytnative-backup-20990101-000000.json"), "{}").unwrap();
+        let dirs = [a.clone(), b.clone()];
+        let (info, bundle) = latest_backup(&dirs).unwrap();
+        assert_eq!((info.path, bundle.created_at), (b.join(file_name(jan26)), jan26));
+        // Made in the same second: the higher counter is the later one.
+        std::fs::write(a.join(format!("{NAME_PREFIX}{}-2.json", crate::fsutil::stamp(jan26))), old_bundle(jan26)).unwrap();
+        assert!(latest_backup(&dirs).unwrap().0.name.ends_with("-2.json"));
+        assert!(latest_backup(&[crate::fsutil::temp_dir("backup-latest-none")]).is_none());
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]
@@ -407,7 +606,7 @@ mod tests {
         seed(&src);
         // Pre-existing older backups (by name).
         for s in ["20200101-000000", "20210101-000000", "20220101-000000"] {
-            std::fs::write(out.join(format!("{NAME_PREFIX}{s}.json")), "{}").unwrap();
+            std::fs::write(out.join(format!("{NAME_PREFIX}{s}.json")), old_bundle(0)).unwrap();
         }
         std::fs::write(out.join("keep-me.json"), "{}").unwrap();
         let p1 = auto_backup_from(&src, &out, 2, BackupOptions::default()).unwrap();
@@ -429,7 +628,7 @@ mod tests {
         seed(&src);
         // Backups "from the future" relative to the current clock.
         for s in ["29990101-000000", "29990102-000000"] {
-            std::fs::write(out.join(format!("{NAME_PREFIX}{s}.json")), "{}").unwrap();
+            std::fs::write(out.join(format!("{NAME_PREFIX}{s}.json")), old_bundle(0)).unwrap();
         }
         let p = auto_backup_from(&src, &out, 2, BackupOptions::default()).unwrap();
         assert!(p.exists());
