@@ -11,3 +11,4 @@
 - Fixed: a cleared "Play next" queue could come back after a restart
 - Fixed: searches from a long session stayed in memory
 - Fixed: starting videos in quick succession could, rarely, leave the newer one not starting
+- Fixed: Hindi and other Indian scripts drawing as nothing on older TVs since 0.2.85: the text shaper now loads there too, and it gave older HarfBuzz versions a font with no letters (#52, thanks @53-DT)

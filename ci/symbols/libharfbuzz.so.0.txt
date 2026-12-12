@@ -17,4 +17,5 @@ hb_face_get_glyph_count
 hb_font_create
 hb_font_destroy
 hb_font_set_scale
+hb_ot_font_set_funcs
 hb_shape

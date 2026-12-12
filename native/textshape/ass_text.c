@@ -45,6 +45,13 @@
 #pragma weak fribidi_get_par_embedding_levels_ex
 #pragma weak fribidi_get_par_embedding_levels
 
+/* HarfBuzz before 2.0 gives hb_font_create() empty font functions: every character maps to glyph
+ * 0 with no advance, so a shaped run draws nothing (Hindi vanished on older firmware once this
+ * library loaded there). Setting HarfBuzz's own OpenType functions, in every HarfBuzz since 0.9.28
+ * and the 2.0+ default, fixes that. Declared here because hb-ot.h is not in the bundled headers,
+ * and weak so a build without it still loads. */
+void hb_ot_font_set_funcs(hb_font_t *font) __attribute__((weak));
+
 #define TEXT_MIN_PX 1
 #define TEXT_MAX_PX 512
 #define TEXT_MAX_RUN_BYTES 4096u
@@ -169,6 +176,8 @@ PlxText *plx_ass_text_open(const char *path, int px)
         return NULL;
     }
     text->hb = hb_font_create(face);
+    if (hb_ot_font_set_funcs)
+        hb_ot_font_set_funcs(text->hb);
     hb_font_set_scale(text->hb, px * 64, px * 64); /* positions in 26.6 pixels */
     return text;
 }
