@@ -3563,7 +3563,11 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
         UserAction::ClearSearchHistory => yt_core::search_history::clear().map(|_| "Search history cleared".to_string()),
         UserAction::SwitchAccount(id) => {
             return match yt_core::accounts::switch(id) {
-                Ok(()) => ("Switched account".into(), true),
+                // Named: with one press for the next account (#87) nothing else says whose turn it is.
+                Ok(()) => {
+                    let name = yt_core::accounts::current().ok().flatten().map(|a| a.name).unwrap_or_default();
+                    (format!("{}  \u{00B7}  {name}", crate::i18n::tr("Switched account")), true)
+                }
                 Err(e) => {
                     crate::log(&format!("accounts: switch: {e:#}"));
                     ("That didn't work, try again".into(), false)

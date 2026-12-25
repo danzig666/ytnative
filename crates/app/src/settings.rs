@@ -397,6 +397,9 @@ pub struct Settings {
     /// "Who's watching?" at start when there is more than one account; off by default (a new
     /// name, so the "on" saved by the first builds is not kept).
     pub ask_who_at_start: bool,
+    /// OK on the sidebar's account goes to the next account (after the last one a guest, then the
+    /// first again) instead of opening the list to pick from (#87).
+    pub account_one_press: bool,
     /// "What's new" (the release notes) at the first start after an update (`whats_new.rs`).
     pub show_whats_new: bool,
     /// Videos start on the faster clients, and move on to the TV client's URLs (prepared in the
@@ -668,6 +671,7 @@ impl Default for Settings {
             left_opens_sidebar: true,
             ask_sign_in: true,
             ask_who_at_start: false,
+            account_one_press: false,
             show_whats_new: true,
             fast_start: true,
             last_seen_version: String::new(),

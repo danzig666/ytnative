@@ -52,6 +52,31 @@ fn rows_of(cx: &Cx<'_, YtHost>, manage: bool) -> Vec<(Row, RowAct)> {
     v
 }
 
+/// Switches to an account, asking for its password first if it has one.
+fn switch_to(id: String, fx: &mut Effects<'_, YtHost>) {
+    match yt_core::accounts::list().ok().and_then(|l| l.into_iter().find(|a| a.id == id)).and_then(|a| a.password) {
+        Some(hash) if !hash.is_empty() => fx.push(Fx::Nav(NavOp::Push(YtArg::Pin(crate::host::PinPurpose::SwitchAccount(id, hash))))),
+        _ => fx.push(Fx::App(YtFx::Act(UserAction::SwitchAccount(id)))),
+    }
+}
+
+/// Whose turn it is after the one in use: the next account, a guest (`None`) after the last one,
+/// the first account after a guest.
+fn next_of(accounts: &[crate::store::AccountRow]) -> Option<&crate::store::AccountRow> {
+    match accounts.iter().position(|a| a.current) {
+        Some(i) => accounts.get(i + 1),
+        None => accounts.first(),
+    }
+}
+
+/// "Switch to the next account with one press" (#87).
+pub fn switch_to_next(cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
+    match next_of(&cx.views.store.accounts) {
+        Some(a) => switch_to(a.id.clone(), fx),
+        None => fx.push(Fx::App(YtFx::Act(UserAction::UseAsGuest))),
+    }
+}
+
 struct State;
 impl LogicalState for State {
     fn write(&self, c: &mut Canon) {
@@ -110,12 +135,7 @@ impl Machine<YtHost> for AccountsScreen {
                             if !self.manage {
                                 fx.push(Fx::Nav(NavOp::Pop));
                             }
-                            match yt_core::accounts::list().ok().and_then(|l| l.into_iter().find(|a| a.id == id)).and_then(|a| a.password) {
-                                Some(hash) if !hash.is_empty() => {
-                                    fx.push(Fx::Nav(NavOp::Push(YtArg::Pin(crate::host::PinPurpose::SwitchAccount(id, hash)))))
-                                }
-                                _ => fx.push(Fx::App(YtFx::Act(UserAction::SwitchAccount(id)))),
-                            }
+                            switch_to(id, fx);
                         }
                         RowAct::Guest => {
                             if !self.manage {
@@ -290,12 +310,7 @@ impl Machine<YtHost> for WhoScreen {
                 if let Some(a) = self.index(*e, accounts.len()).map(|i| &accounts[i]) {
                     fx.push(Fx::Nav(NavOp::Pop));
                     if !a.current {
-                        match yt_core::accounts::list().ok().and_then(|l| l.into_iter().find(|x| x.id == a.id)).and_then(|x| x.password) {
-                            Some(hash) if !hash.is_empty() => {
-                                fx.push(Fx::Nav(NavOp::Push(YtArg::Pin(crate::host::PinPurpose::SwitchAccount(a.id.clone(), hash)))))
-                            }
-                            _ => fx.push(Fx::App(YtFx::Act(UserAction::SwitchAccount(a.id.clone())))),
-                        }
+                        switch_to(a.id.clone(), fx);
                     }
                 }
                 Handled::Yes
@@ -442,5 +457,27 @@ impl Screen<YtHost> for WhoScreen {
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_of;
+    use crate::store::AccountRow;
+
+    fn row(id: &str, current: bool) -> AccountRow {
+        AccountRow { id: id.into(), name: id.into(), current, kids: false, avatar: None }
+    }
+
+    #[test]
+    fn one_press_goes_round_the_accounts_and_the_guest() {
+        let id = |l: &[AccountRow]| next_of(l).map(|a| a.id.clone());
+        assert_eq!(id(&[row("a", true), row("b", false)]).as_deref(), Some("b"));
+        // After the last account, a guest; after the guest, the first account.
+        assert_eq!(id(&[row("a", false), row("b", true)]), None);
+        assert_eq!(id(&[row("a", false), row("b", false)]).as_deref(), Some("a"));
+        // One account: it and the guest take turns.
+        assert_eq!(id(&[row("a", true)]), None);
+        assert_eq!(id(&[row("a", false)]).as_deref(), Some("a"));
     }
 }

@@ -393,6 +393,10 @@ impl BrowseScreen {
             }
             NavItem::Account => {
                 let store = &cx.views.store;
+                if store.settings.account_one_press && !store.accounts.is_empty() {
+                    super::accounts::switch_to_next(cx, fx);
+                    return;
+                }
                 fx.push(Fx::Nav(NavOp::Push(match (store.signed_in, store.accounts.len()) {
                     // More than one user: a click picks one; a held OK manages them.
                     (true, n) if n > 1 => YtArg::AccountsSwitch,
