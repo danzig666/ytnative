@@ -1,1 +1,0 @@
-- New setting: "Switch to the next account with one press" (Settings > Account & about, off by default). OK on the account in the sidebar then goes to the next account, with the guest after the last one, instead of opening the list; hold OK for the full list. Thanks @pspzockerscene for the suggestion (#87)
