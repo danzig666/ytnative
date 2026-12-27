@@ -185,19 +185,20 @@ pub fn resolve_as(api: &Api, video_id: &str, bearer: Option<&str>, page_id: Opti
     // (private videos, members only), once the URLs' challenges are solved.
     let mut signed = "not tried (signed out)".to_string();
     if let Some(bearer) = bearer {
-        match signed_in_as(api, video_id, bearer, page_id) {
+        let (answer, brand_refusal) = signed_in_noted(api, video_id, bearer, page_id);
+        match answer {
             Ok(Ok(mut r)) => {
                 r.age_restricted = Some(refusals.iter().any(|reason| is_age_refusal(reason)));
                 return Ok(r);
             }
             Ok(Err(reason)) => {
-                signed = format!("refused: {reason}");
+                signed = format!("({}) refused: {reason}", asked_as(page_id, brand_refusal.as_deref()));
                 errors.push(format!("tv_signed_in: {reason}"));
                 refusals.push(reason);
             }
             Err(e) => {
                 // Not a refusal of this video: the viewer is told what the ring said.
-                signed = format!("failed: {e:#}");
+                signed = format!("({}) failed: {e:#}", asked_as(page_id, brand_refusal.as_deref()));
                 eprintln!("[streams] signed-in TV client for {video_id}: {e:#}");
             }
         }
@@ -268,14 +269,30 @@ pub fn signed_in(api: &Api, video_id: &str, bearer: &str) -> Result<std::result:
 
 /// [`signed_in`] for a brand account (`page_id`, sent as `X-Goog-PageId`).
 pub fn signed_in_as(api: &Api, video_id: &str, bearer: &str, page_id: Option<&str>) -> Result<std::result::Result<Resolved, String>> {
-    match tv_as(api, video_id, Some(bearer), page_id)? {
+    signed_in_noted(api, video_id, bearer, page_id).0
+}
+
+/// [`signed_in_as`], and the brand account's refusal when the primary account was asked after it.
+#[allow(clippy::type_complexity)]
+fn signed_in_noted(api: &Api, video_id: &str, bearer: &str, page_id: Option<&str>) -> (Result<std::result::Result<Resolved, String>>, Option<String>) {
+    match tv_as(api, video_id, Some(bearer), page_id) {
         // A brand account cannot confirm its age: YouTube asks for "your primary account" (#74),
         // whose age the browser plays such a video with. Asked again as the primary account.
-        Err(reason) if page_id.is_some() && wants_primary_account(&reason) => {
+        Ok(Err(reason)) if page_id.is_some() && wants_primary_account(&reason) => {
             eprintln!("[streams] {video_id}: refused to the brand account for its age; asking as the primary account");
-            tv_as(api, video_id, Some(bearer), None)
+            (tv_as(api, video_id, Some(bearer), None), Some(reason))
         }
-        r => Ok(r),
+        r => (r, None),
+    }
+}
+
+/// Who the signed-in TV client asked as, for the log (#74): a sign-in made as a brand account has
+/// no page id either, so its "primary account" refusal says that the sign-in itself is the brand's.
+fn asked_as(page_id: Option<&str>, brand_refusal: Option<&str>) -> String {
+    match (page_id, brand_refusal) {
+        (_, Some(r)) => format!("primary account, after the brand account was refused: {r}"),
+        (Some(_), None) => "brand account".into(),
+        (None, None) => "the sign-in's own account".into(),
     }
 }
 
