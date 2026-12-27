@@ -653,7 +653,8 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Action("Sign in with a code", |fx| fx.push(Fx::Nav(NavOp::Push(YtArg::SignIn)))),
             Opt("Ask to sign in at start", |s| on_off(s.ask_sign_in), |s, _| s.ask_sign_in = !s.ask_sign_in),
             Opt("Ask who's watching at start", |s| on_off(s.ask_who_at_start), |s, _| s.ask_who_at_start = !s.ask_who_at_start),
-            Opt("Switch to the next account with one press", |s| on_off(s.account_one_press), |s, _| s.account_one_press = !s.account_one_press),
+            Opt("Switch to the next account with one press (hold OK for the list)", |s| on_off(s.account_one_press), |s, _| s.account_one_press = !s.account_one_press),
+            Opt("Hide the guest in the account switcher", |s| on_off(s.hide_guest), |s, _| s.hide_guest = !s.hide_guest),
             Action("Sign out", |fx| {
                 fx.push(Fx::App(YtFx::SignOut));
                 fx.push(Fx::App(YtFx::Toast("Signed out".into())));

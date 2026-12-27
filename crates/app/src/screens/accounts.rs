@@ -35,7 +35,7 @@ fn rows_of(cx: &Cx<'_, YtHost>, manage: bool) -> Vec<(Row, RowAct)> {
         })
         .collect();
     // With accounts to come back to, a guest's row after them.
-    if !v.is_empty() {
+    if !v.is_empty() && guest_shown(cx) {
         let guest = cx.views.store.guest;
         let row = Row::new("Guest").value(crate::i18n::tr(if guest { "current" } else { "switch" })).active(guest).icon(crate::ui::icon::Kind::User);
         v.push((row, RowAct::Guest));
@@ -60,21 +60,29 @@ fn switch_to(id: String, fx: &mut Effects<'_, YtHost>) {
     }
 }
 
-/// Whose turn it is after the one in use: the next account, a guest (`None`) after the last one,
-/// the first account after a guest.
-fn next_of(accounts: &[crate::store::AccountRow]) -> Option<&crate::store::AccountRow> {
+/// "Guest" is among those to pick from: unless hidden in the settings (#94), and always while a
+/// guest watches.
+fn guest_shown(cx: &Cx<'_, YtHost>) -> bool {
+    !cx.views.store.settings.hide_guest || cx.views.store.guest
+}
+
+/// Whose turn it is after the one in use: the next account, a guest (`None`) after the last one
+/// (`guest`: not hidden), the first account after a guest.
+fn next_of(accounts: &[crate::store::AccountRow], guest: bool) -> Option<&crate::store::AccountRow> {
     match accounts.iter().position(|a| a.current) {
-        Some(i) => accounts.get(i + 1),
+        Some(i) => accounts.get(i + 1).or(if guest { None } else { accounts.first() }),
         None => accounts.first(),
     }
 }
 
-/// "Switch to the next account with one press" (#87).
-pub fn switch_to_next(cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
-    match next_of(&cx.views.store.accounts) {
+/// "Switch to the next account with one press" (#87). False: there is nobody else to switch to.
+pub fn switch_to_next(cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) -> bool {
+    match next_of(&cx.views.store.accounts, guest_shown(cx)) {
+        Some(a) if a.current => return false,
         Some(a) => switch_to(a.id.clone(), fx),
         None => fx.push(Fx::App(YtFx::Act(UserAction::UseAsGuest))),
     }
+    true
 }
 
 struct State;
@@ -299,7 +307,7 @@ impl Machine<YtHost> for WhoScreen {
         }
         let accounts = &cx.views.store.accounts;
         match ev {
-            ScreenEvent::Activate(e) if self.index(*e, accounts.len() + 1) == Some(accounts.len()) => {
+            ScreenEvent::Activate(e) if self.index(*e, tiles(cx)) == Some(accounts.len()) => {
                 fx.push(Fx::Nav(NavOp::Pop));
                 if !cx.views.store.guest {
                     fx.push(Fx::App(YtFx::Act(UserAction::UseAsGuest)));
@@ -369,9 +377,9 @@ impl Focusable<YtHost> for WhoScreen {
     }
 }
 
-/// The tiles of "Who's watching?": the accounts, then "Guest".
+/// The tiles of "Who's watching?": the accounts, then "Guest" (unless hidden).
 fn tiles(cx: &Cx<'_, YtHost>) -> usize {
-    cx.views.store.accounts.len() + 1
+    cx.views.store.accounts.len() + guest_shown(cx) as usize
 }
 
 /// The tile of whoever watches now: the current account, or "Guest".
@@ -399,7 +407,7 @@ impl Screen<YtHost> for WhoScreen {
         let accounts = &cx.views.store.accounts;
         let len = tiles(cx);
         let focus = cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.index(k.elem, len));
-        {
+        if guest_shown(cx) {
             // "Guest" after the accounts: a person on a grey disc.
             let i = accounts.len();
             let r = Self::tile(i, len);
@@ -471,7 +479,7 @@ mod tests {
 
     #[test]
     fn one_press_goes_round_the_accounts_and_the_guest() {
-        let id = |l: &[AccountRow]| next_of(l).map(|a| a.id.clone());
+        let id = |l: &[AccountRow]| next_of(l, true).map(|a| a.id.clone());
         assert_eq!(id(&[row("a", true), row("b", false)]).as_deref(), Some("b"));
         // After the last account, a guest; after the guest, the first account.
         assert_eq!(id(&[row("a", false), row("b", true)]), None);
@@ -479,5 +487,9 @@ mod tests {
         // One account: it and the guest take turns.
         assert_eq!(id(&[row("a", true)]), None);
         assert_eq!(id(&[row("a", false)]).as_deref(), Some("a"));
+        // The guest hidden (#94): the accounts alone, round and round.
+        let id = |l: &[AccountRow]| next_of(l, false).map(|a| a.id.clone());
+        assert_eq!(id(&[row("a", false), row("b", true)]).as_deref(), Some("a"));
+        assert_eq!(id(&[row("a", true)]).as_deref(), Some("a"));
     }
 }

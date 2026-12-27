@@ -400,6 +400,8 @@ pub struct Settings {
     /// OK on the sidebar's account goes to the next account (after the last one a guest, then the
     /// first again) instead of opening the list to pick from (#87).
     pub account_one_press: bool,
+    /// No "Guest" among the accounts to switch to, for who never watches without one (#94).
+    pub hide_guest: bool,
     /// "What's new" (the release notes) at the first start after an update (`whats_new.rs`).
     pub show_whats_new: bool,
     /// Videos start on the faster clients, and move on to the TV client's URLs (prepared in the
@@ -673,6 +675,7 @@ impl Default for Settings {
             ask_sign_in: true,
             ask_who_at_start: false,
             account_one_press: false,
+            hide_guest: false,
             show_whats_new: true,
             fast_start: true,
             last_seen_version: String::new(),

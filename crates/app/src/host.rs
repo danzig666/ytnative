@@ -239,7 +239,6 @@ pub enum UserAction {
     /// One of the bell's choices (`SUBSCRIPTION_NOTIFICATION_STATE_*`, as `options` name them)
     /// for a subscribed channel; "all" also keeps it on the Notifications list here.
     BellChoice { channel_id: String, name: String, state: String, label: String, options: Vec<yt_core::actions::NotificationOption> },
-    WatchLater(String),
     /// Add (true) or remove a video from a playlist.
     Playlist { playlist_id: String, video_id: String, add: bool },
     NewPlaylist { title: String, video_id: String },
@@ -3451,13 +3450,19 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
             s.set_notifications(&o.params)?;
             Ok(crate::i18n::tr("Notifications: {}").replace("{}", crate::i18n::tr(label)))
         }),
-        UserAction::WatchLater(v) => with_session(session, |s| s.watch_later_add(v)).map(|_| "Saved to Watch later".to_string()),
         UserAction::Playlist { playlist_id, video_id, add } => with_session(session, |s| {
             if *add {
-                s.add_to_playlist(playlist_id, video_id).map(|_| "Added to playlist".to_string())
+                s.add_to_playlist(playlist_id, video_id)?;
             } else {
-                s.remove_from_playlist(playlist_id, video_id).map(|_| "Removed from playlist".to_string())
+                s.remove_from_playlist(playlist_id, video_id)?;
             }
+            Ok(match (playlist_id == yt_core::actions::WATCH_LATER, *add) {
+                (true, true) => "Saved to Watch later",
+                (true, false) => "Removed from Watch later",
+                (false, true) => "Added to playlist",
+                (false, false) => "Removed from playlist",
+            }
+            .to_string())
         }),
         UserAction::NewPlaylist { title, video_id } => with_session(session, |s| {
             s.create_playlist(title, yt_core::actions::Privacy::Private, &[video_id.as_str()])

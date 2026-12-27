@@ -1,2 +1,6 @@
 - New: while seeking, the title of the chapter you are seeking to is shown above the preview picture. In the YouTube-style player, the chapter beside the time now also follows the seek when "Confirm seeking with OK" is on
 - Fixed: a video removed from the open playlist with "Save to playlist…" now disappears from the page right away. Thanks @pspzockerscene for the report (#93)
+- New: "Save to Watch later" in the menus turns into "Remove from Watch later" when the video is already there, and every video on the page of one of your own playlists can be removed from that playlist, also far down a long one. Thanks @pspzockerscene for the suggestion (#92)
+- New setting: Settings > Account & about > "Hide the guest in the account switcher". Off by default. Thanks @pspzockerscene for the suggestion (#94)
+- New: Left closes the player's chapter list too, as Back does. Thanks @pspzockerscene for the suggestion (#91)
+- The setting for switching accounts with one press now says that holding OK opens the list. Thanks @pspzockerscene for the suggestion (#87)

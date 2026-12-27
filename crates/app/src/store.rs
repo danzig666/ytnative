@@ -723,6 +723,27 @@ impl Store {
         at..at + n
     }
 
+    /// The YouTube playlist whose page card `elem` is on ("VL" taken off), and whether it is the
+    /// user's own: YouTube gives the page's first cards a "Remove from" item then, the later ones not.
+    pub fn playlist_of_card(&self, elem: u32) -> Option<(&str, bool)> {
+        use yt_core::actions::MenuKind;
+        self.feeds.iter().find_map(|(k, f)| {
+            let FeedKey::Browse { id, .. } = k else { return None };
+            let pl = id.strip_prefix("VL")?;
+            f.cards.iter().any(|c| c.elem == elem).then(|| {
+                let own = |m: &yt_core::actions::MenuAction| matches!(m.kind, MenuKind::RemoveFromPlaylist | MenuKind::RemoveFromWatchLater);
+                (pl, pl == yt_core::actions::WATCH_LATER || f.cards.iter().any(|c| c.item.menu.iter().any(own)))
+            })
+        })
+    }
+
+    /// The video is in Watch later, as YouTube last said and the app has changed since; None: not
+    /// known (never asked, or the answer failed).
+    pub fn in_watch_later(&self, video_id: &str) -> Option<bool> {
+        let l = self.playlist_options.get(video_id).filter(|l| !l.is_empty())?;
+        Some(l.iter().any(|o| o.playlist_id == yt_core::actions::WATCH_LATER && o.contains))
+    }
+
     /// The card is in Home's "Continue watching" row.
     pub fn in_continue_row(&self, elem: u32) -> bool {
         let Some(f) = self.feeds.get(&FeedKey::Section(Section::Home)).filter(|f| f.continue_row) else { return false };
@@ -1324,6 +1345,25 @@ mod tests {
         assert_ne!(st.feed(&wl).unwrap().gen, gen);
         assert_eq!(shown(&other).len(), 5);
         assert_eq!(shown(&home).len(), 5);
+    }
+
+    #[test]
+    fn a_card_knows_the_playlist_page_it_is_on() {
+        use yt_core::actions::{MenuAction, MenuCommand, MenuKind};
+        let mut st = Store::new(Settings::default());
+        let (wl, mine, other, home) = (FeedKey::browse("VLWL", None), FeedKey::browse("VLPL1", None), FeedKey::browse("VLPL2", None), FeedKey::Section(Section::Home));
+        for k in [&wl, &other, &home] {
+            st.apply(k, home_page(), false);
+        }
+        // Only the first card has YouTube's "Remove from": the playlist is the user's all the same.
+        let mut p = home_page();
+        p.shelves[0].items[0].menu = vec![MenuAction { kind: MenuKind::RemoveFromPlaylist, label: "Remove from Mine".into(), command: MenuCommand::None }];
+        st.apply(&mine, p, false);
+        let last = |k: &FeedKey| st.playlist_of_card(st.cards(k).last().unwrap().elem);
+        assert_eq!(last(&wl), Some(("WL", true)));
+        assert_eq!(last(&mine), Some(("PL1", true)));
+        assert_eq!(last(&other), Some(("PL2", false)));
+        assert_eq!(last(&home), None);
     }
 
     #[test]

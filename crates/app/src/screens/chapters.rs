@@ -1,11 +1,11 @@
 //! Chapter selector over the player: a panel on the right listing the video's chapters with their
-//! start times. Focus starts on the chapter being played; OK jumps there and closes, BACK closes.
+//! start times. Focus starts on the chapter being played; OK jumps there and closes, BACK or Left closes.
 //! Up/Down, the wheel and the Magic Remote pointer move through the list. A long chapter name
 //! wraps onto more lines (its row grows), so the whole name is readable.
 
 use crate::host::{YtFx, YtHost};
 use crate::ui::{self, VList};
-use plx_machine::machine::{Canon, Cx, Effects, EntryId, FocusKey, Fx, GroupId, Handled, LogicalState, Machine, NavOp, ScreenEvent};
+use plx_machine::machine::{Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputEvent, InputKind, Key, LogicalState, Machine, NavOp, ScreenEvent};
 use plx_ui::frame::Budget;
 use plx_ui::screen::{At, Dir, DrawFrame, Focusable, GroupSpec, Placed, RenderStrategy, Screen, Step};
 use plx_ui::Rect;
@@ -117,6 +117,13 @@ impl Machine<YtHost> for ChaptersScreen {
                 if let Some(i) = self.list.index(*e, ch.len()) {
                     fx.push(Fx::App(YtFx::JumpTo(ch[i].1)));
                     // A presented overlay closes with Dismiss (Pop would act on the player's stack).
+                    fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
+                }
+                Handled::Yes
+            }
+            // Left closes it as BACK does (#91), as in the option menus.
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Left, edge, .. }, .. }) => {
+                if *edge == Edge::Down {
                     fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
                 }
                 Handled::Yes
