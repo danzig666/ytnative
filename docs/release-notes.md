@@ -1,2 +1,0 @@
-- New: a "Live" button on channel pages lists the channel's upcoming, live and past streams. The pin button beside it puts that list (or the channel, from its other lists) in the sidebar, and Settings > Interface > "Start in" can now open the app on anything pinned there. Thanks @diggerhire for the suggestion (#86)
-- Fixed: some upcoming streams and premieres on channel pages counted as ordinary videos, so "Hide upcoming streams on channel pages" left them there
