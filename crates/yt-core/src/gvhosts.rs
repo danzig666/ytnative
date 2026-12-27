@@ -74,6 +74,12 @@ pub fn fallback_url(url: &str) -> Option<String> {
     Some(format!("{base}{sep}fallback_count=1{frag}"))
 }
 
+/// Whether two URLs' hosts are of the same media network.
+pub fn same_network(a: &str, b: &str) -> bool {
+    let net = |u| host_of(u).and_then(network);
+    net(a).is_some_and(|n| net(b) == Some(n))
+}
+
 /// Skips the network of the URL's host for a while.
 pub fn mark_failed(url: &str) {
     let Some(net) = host_of(url).and_then(network) else { return };

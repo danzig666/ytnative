@@ -521,7 +521,51 @@ pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<
     }
 }
 
+/// The SABR stream's URL is renewed this long before it expires, while the buffer plays on.
+const SABR_RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
+/// A server that wants another player response this soon after the last one isn't helped by them.
+const SABR_SESSION_MIN: Duration = Duration::from_secs(60);
+/// How long after a renewal the next one ahead of an expiry is tried.
+const SABR_RENEW_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+/// Whether the SABR stream's URL is to be renewed ahead of its expiry (`now`, `expires`: seconds
+/// since 1970; `since`: the last renewal, or the start).
+fn sabr_renewal_due(now: u64, expires: Option<u64>, since: Duration) -> bool {
+    expires.is_some_and(|e| now + SABR_RENEW_BEFORE.as_secs() >= e) && since >= SABR_RENEW_AGAIN
+}
+
+/// Waits `ms`, in short steps: a stop or a seek ends it.
+fn wait_unless(ms: u64, abort: &dyn Fn() -> bool) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while !abort() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// A new player response for the SABR stream, of the client it plays with: asked of that client
+/// again, with the server's token; the TV client's (its URL has a challenge to solve, and it may
+/// need the account) through `refresh`.
+fn sabr_session(
+    http: &reqwest::blocking::Client,
+    tv: &yt_core::bootstrap::TvConfig,
+    of: &yt_core::streams::Resolved,
+    token: Option<&str>,
+    refresh: &Option<Refresh>,
+) -> anyhow::Result<serde_json::Value> {
+    if yt_core::streams::from_tv_client(of) {
+        let r = refresh.as_ref().and_then(|f| f()).ok_or_else(|| anyhow::anyhow!("could not resolve again"))?;
+        anyhow::ensure!(yt_core::streams::from_tv_client(&r), "resolved again with another client");
+        return Ok(r.raw);
+    }
+    yt_core::innertube::Api { http, cfg: tv }.player_again(of.client, &of.video_id, token)
+}
+
 /// SABR fetcher feeding both lanes.
+#[allow(clippy::too_many_arguments)]
 pub fn run_sabr(
     resolved: yt_core::streams::Resolved,
     tv: yt_core::bootstrap::TvConfig,
@@ -530,8 +574,9 @@ pub fn run_sabr(
     video: Arc<Lane>,
     audio: Arc<Lane>,
     ctl: Arc<SourceCtl>,
+    refresh: Option<Refresh>,
 ) {
-    use yt_core::sabr::{SabrStream, Track};
+    use yt_core::sabr::{SabrFailure, SabrStream, Track};
     let fail = |e: String| {
         video.fail(e.clone());
         audio.fail(e);
@@ -540,7 +585,7 @@ pub fn run_sabr(
         Ok(h) => h,
         Err(e) => return fail(format!("http: {e}")),
     };
-    let mut s = match SabrStream::from_resolved(http, &resolved, &tv, Some(itags.0), itags.1, audio_track.as_deref()) {
+    let mut s = match SabrStream::from_resolved(http.clone(), &resolved, &tv, Some(itags.0), itags.1, audio_track.as_deref()) {
         Ok(s) => s,
         Err(e) => return fail(format!("SABR: {e:#}")),
     };
@@ -551,10 +596,16 @@ pub fn run_sabr(
     let mut trims = [Trim { target: Some(target) }, Trim { target: Some(target) }];
     let mut demux: [Option<(Box<dyn Demuxer>, Framer)>; 2] = [None, None];
     let mut failures = 0;
+    // When the session was last renewed for the server's asking, and for its expiry.
+    let mut swapped: Option<Instant> = None;
+    let mut renewed = Instant::now();
+    let mut ended: Option<String> = None;
     while !ctl.stop.load(Relaxed) {
         let (g, t) = ctl.current();
         if g != gen {
             gen = g;
+            failures = 0;
+            ended = None;
             s.seek(t / 1_000_000);
             trims = [Trim { target: Some(t) }, Trim { target: Some(t) }];
         }
@@ -564,10 +615,34 @@ pub fn run_sabr(
             let _ = video.wait_room(&ctl, 0);
             continue;
         }
+        let abort = || ctl.stop.load(Relaxed) || ctl.gen.load(Acquire) != gen;
+        if let Some(e) = &ended {
+            // No more to come: what is buffered plays out first (a seek back tries again).
+            if video.is_empty() || (itags.1.is_some() && audio.is_empty()) {
+                return fail(e.clone());
+            }
+            wait_unless(200, &abort);
+            continue;
+        }
         let vf = video.fill(&ctl, VIDEO_MAX_BYTES, VIDEO_HARD_MAX_BYTES);
         let af = itags.1.is_some().then(|| audio.fill(&ctl, AUDIO_MAX_BYTES, AUDIO_HARD_MAX_BYTES));
         if !sabr_may_poll(vf, af) {
             let _ = if !vf.room { video.wait_room(&ctl, VIDEO_MAX_BYTES) } else { audio.wait_room(&ctl, AUDIO_MAX_BYTES) };
+            continue;
+        }
+        // The server's pause between answers, here rather than in the poll: a seek ends it.
+        let pause = s.take_backoff_ms();
+        if pause > 0 {
+            wait_unless(pause, &abort);
+            continue;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if sabr_renewal_due(now, s.expires_at(), renewed.elapsed()) {
+            renewed = Instant::now();
+            match sabr_session(&http, &tv, &resolved, None, &refresh).and_then(|pr| s.swap_session(&pr)) {
+                Ok(()) => crate::log("feed: SABR: renewed before its expiry"),
+                Err(e) => crate::log(&format!("feed: SABR: not renewed before its expiry: {e:#}")),
+            }
             continue;
         }
         s.set_player_time(Some(ctl.playhead_ns.load(Relaxed).max(0) / 1_000_000));
@@ -577,12 +652,33 @@ pub fn run_sabr(
                 v
             }
             Err(e) => {
-                failures += 1;
                 crate::log(&format!("feed: SABR poll: {e:#}"));
-                if failures >= 5 {
-                    return fail(format!("SABR: {e:#}"));
+                let known = e.downcast_ref::<SabrFailure>();
+                if known.is_some_and(|k| k.is_final() || matches!(k, SabrFailure::NoProgress)) {
+                    ended = Some(format!("{e:#}"));
+                    continue;
                 }
-                std::thread::sleep(Duration::from_millis(500 * failures));
+                if let Some(k) = known.filter(|k| k.wants_session()) {
+                    // The server asked for a new player response, or refused what the last one
+                    // gave: the stream goes on with a new one, the buffer playing meanwhile.
+                    if swapped.is_some_and(|t| t.elapsed() < SABR_SESSION_MIN) {
+                        ended = Some(format!("{e:#}"));
+                        continue;
+                    }
+                    match sabr_session(&http, &tv, &resolved, k.reload_token(), &refresh).and_then(|pr| s.swap_session(&pr)) {
+                        Ok(()) => {
+                            crate::log("feed: SABR: going on with a new player response");
+                            swapped = Some(Instant::now());
+                            renewed = Instant::now();
+                            continue;
+                        }
+                        Err(e) => crate::log(&format!("feed: SABR: no new player response: {e:#}")),
+                    }
+                }
+                if gives_up(&video, &mut failures) {
+                    return fail(format!("{e:#}"));
+                }
+                retry_wait(failures, &abort);
                 continue;
             }
         };
@@ -855,6 +951,76 @@ mod tests {
         assert!(gives_up(&lane, &mut n), "played out");
         let mut n = 0;
         assert_eq!((0..5).filter(|_| gives_up(&lane, &mut n)).count(), 1, "empty from the start: the fifth failure");
+    }
+
+    #[test]
+    fn sabr_is_renewed_ahead_of_its_expiry_and_not_over_and_over() {
+        let long = Duration::from_secs(3600);
+        assert!(!sabr_renewal_due(1000, None, long));
+        assert!(!sabr_renewal_due(1000, Some(1301), long));
+        assert!(sabr_renewal_due(1000, Some(1300), long));
+        assert!(sabr_renewal_due(1000, Some(900), long));
+        assert!(!sabr_renewal_due(1000, Some(1300), Duration::from_secs(599)), "just renewed, and as short-lived");
+    }
+
+    #[test]
+    fn a_wait_ends_with_a_seek() {
+        let t = Instant::now();
+        wait_unless(60_000, &|| t.elapsed() > Duration::from_millis(60));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let t = Instant::now();
+        wait_unless(120, &|| false);
+        assert!(t.elapsed() >= Duration::from_millis(120));
+    }
+
+    /// Plays a video through SABR into the lanes against real YouTube, the playhead moving at ten
+    /// times the speed, with two seeks: `cargo test -p ytnative-app live_sabr -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_sabr_lanes() {
+        use yt_core::innertube::{Api, Client};
+        let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let tv = yt_core::bootstrap::fetch(&http).unwrap();
+        let api = Api { http: &http, cfg: &tv };
+        let id = "aqz-KE-bpKQ";
+        let mut r = yt_core::streams::resolve(&api, id, None).unwrap();
+        r.client = Client::VisionOs;
+        r.raw = api.player(Client::VisionOs, id, None).unwrap();
+        let (video, audio, ctl) = (Lane::new(), Lane::new(), Arc::new(SourceCtl::default()));
+        let (v, a, c) = (video.clone(), audio.clone(), ctl.clone());
+        let th = std::thread::spawn(move || run_sabr(r, tv, (298, Some(140)), None, v, a, c, None));
+        for (gen, from_s, to_s) in [(1u64, 0i64, 30i64), (2, 40, 50), (3, 5, 90)] {
+            let t0 = Instant::now();
+            ctl.target_ns.store(from_s * 1_000_000_000, Release);
+            ctl.playhead_ns.store(from_s * 1_000_000_000, Relaxed);
+            video.reset(gen);
+            audio.reset(gen);
+            ctl.gen.store(gen, Release);
+            let (mut first, mut last, mut units) = (None, 0, 0);
+            while last < to_s * 1_000_000_000 && t0.elapsed() < Duration::from_secs(40) {
+                let edge = ctl.playhead_ns.load(Relaxed) + 1_000_000_000;
+                for l in [&audio, &video] {
+                    while l.peek_pts().is_some_and(|p| p <= edge) {
+                        let u = l.pop().unwrap();
+                        first.get_or_insert((u.pts_ns / 1_000_000, t0.elapsed()));
+                        last = last.max(u.pts_ns);
+                        units += 1;
+                    }
+                }
+                if let Some(e) = video.error() {
+                    println!("seek {from_s} s: played to {} s, then: {e}", last / 1_000_000_000);
+                    break;
+                }
+                if !video.is_empty() && !audio.is_empty() {
+                    ctl.playhead_ns.fetch_add(200_000_000, Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("seek {from_s} s: first unit (ms, after) {first:?}, {units} units to {} s in {:?}", last / 1_000_000_000, t0.elapsed());
+            assert!(units > 0);
+        }
+        ctl.stop.store(true, Relaxed);
+        th.join().unwrap();
     }
 
     #[test]

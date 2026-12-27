@@ -308,6 +308,14 @@ fn tv_as(api: &Api, video_id: &str, bearer: Option<&str>, page_id: Option<&str>)
             fixed += crate::jsc::decipher_formats(&player, formats)?;
         }
     }
+    // A SABR URL carries the same `n` challenge; unsolved, the media server refuses it.
+    if let Some(url) = pr["streamingData"]["serverAbrStreamingUrl"].as_str() {
+        let mut one = [serde_json::json!({ "url": url })];
+        match crate::jsc::decipher_formats(&player, &mut one) {
+            Ok(_) if one[0]["url"].is_string() => pr["streamingData"]["serverAbrStreamingUrl"] = one[0]["url"].take(),
+            r => eprintln!("[streams] {video_id}: SABR URL's challenge not solved ({r:?})"),
+        }
+    }
     let who = if bearer.is_some() { "signed-in" } else { "signed-out" };
     eprintln!("[streams] {video_id}: {who} TV client, {fixed} stream URLs solved in {} ms", t0.elapsed().as_millis());
     let mut r = build(client, video_id, pr);

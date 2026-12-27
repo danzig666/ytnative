@@ -10,7 +10,14 @@
 //! - a response without media is pacing, not EOF: wait `backoff_time_ms` (or an own backoff) and ask
 //!   again; end of stream = every track received its `end_segment_number`;
 //! - SabrRedirect switches host, SabrContextUpdate/SendingPolicy are honoured, ReloadPlayerResponse
-//!   and attestation demands surface as typed errors ([`SabrFailure`]).
+//!   and attestation demands surface as typed errors ([`SabrFailure`]);
+//! - a new player response can be swapped into the running stream ([`SabrStream::swap_session`]):
+//!   what is buffered stays, the next request goes on with the new URL and config;
+//! - answers without media while little is buffered are not pacing: the stream ended short of its
+//!   stated length, the server withholds it for an attestation, or it makes no progress.
+//!
+//! The last two, the host moves and the checks on foreign answers follow SmartTube's SABR module
+//! (reviewed 2026-12-27 through 16d07c6b).
 
 use super::formats::{self, SabrFormat, Track};
 use super::proto::*;
@@ -43,10 +50,35 @@ pub enum SabrFailure {
     AttestationRequired,
     /// HTTP error status from the media server (403 = wrong client / missing PO token / expired URL).
     Http(u16),
+    /// Attestation pending, and the server stopped sending media until it comes.
+    AttestationPending,
+    /// The answer is not a UMP stream (a web page, garbage).
+    NotUmp(String),
     /// SabrError part.
     Server(String),
     /// Too many responses in a row without any media.
     NoProgress,
+}
+
+impl SabrFailure {
+    /// A fresh `/player` response may help: the server asked for one, refused the URL (expired) or
+    /// the config that came with it.
+    pub fn wants_session(&self) -> bool {
+        matches!(self, SabrFailure::ReloadPlayerResponse { .. } | SabrFailure::Http(401 | 403 | 410) | SabrFailure::Server(_))
+    }
+
+    /// The token to send with that `/player` request, if the server gave one.
+    pub fn reload_token(&self) -> Option<&str> {
+        match self {
+            SabrFailure::ReloadPlayerResponse { token } => token.as_deref().filter(|t| !t.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// Asking again gets the same answer: there is no PO token to give.
+    pub fn is_final(&self) -> bool {
+        matches!(self, SabrFailure::AttestationRequired | SabrFailure::AttestationPending)
+    }
 }
 
 impl std::fmt::Display for SabrFailure {
@@ -54,6 +86,8 @@ impl std::fmt::Display for SabrFailure {
         match self {
             SabrFailure::ReloadPlayerResponse { .. } => write!(f, "SABR: server requested a player-response reload"),
             SabrFailure::AttestationRequired => write!(f, "SABR: attestation required (PO token)"),
+            SabrFailure::AttestationPending => write!(f, "SABR: media withheld until attestation (PO token)"),
+            SabrFailure::NotUmp(s) => write!(f, "SABR: not a media answer ({s})"),
             SabrFailure::Http(s) => write!(f, "SABR: HTTP {s}"),
             SabrFailure::Server(s) => write!(f, "SABR: server error {s}"),
             SabrFailure::NoProgress => write!(f, "SABR: no media progress"),
@@ -197,6 +231,23 @@ impl TrackState {
     }
 }
 
+/// Less than this buffered ahead of the playhead: an answer without media is not pacing (the
+/// server paces at some 27 s).
+const STARVED_MS: i64 = 8_000;
+/// Media-less answers in a row, starved, after which an attestation still pending is what holds
+/// the media back.
+const PENDING_ANSWERS: u32 = 3;
+/// Media-less answers in a row, starved, that end a stream whose buffer ends within
+/// [`END_SHORT_MS`] of the stated length: a picture track is often shorter than the sound.
+const END_ANSWERS: u32 = 3;
+const END_SHORT_MS: i64 = 6_000;
+/// Media-less answers in a row, starved, after which the stream makes no progress.
+const STARVED_ANSWERS: u32 = 8;
+/// A seek to the very end goes this far before it: there is nothing to ask for past it.
+const SEEK_END_MS: i64 = 500;
+/// The length taken for a segment whose header gives none and whose track tells no better.
+const SEGMENT_MS: i64 = 5_000;
+
 /// Counters for diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct SabrStats {
@@ -204,6 +255,8 @@ pub struct SabrStats {
     pub bytes: u64,
     pub empty_responses: u32,
     pub redirects: u32,
+    /// Player responses swapped in ([`SabrStream::swap_session`]).
+    pub sessions: u32,
     pub backoff_ms_total: u64,
     /// Last StreamProtectionStatus (1 OK, 2 pending, 3 required).
     pub protection_status: i32,
@@ -226,6 +279,12 @@ pub struct SabrStream {
     last_seek: Instant,
     reemit_init: bool,
     empty_streak: u32,
+    /// Of `empty_streak`, the answers since the buffer ran low ([`STARVED_MS`]).
+    starved_streak: u32,
+    /// Where the last redirect came from: gone back to when its target doesn't answer.
+    redirected_from: Option<String>,
+    /// Answers in a row that broke off before one whole segment.
+    broken: u32,
     finished: bool,
     pub stats: SabrStats,
     /// Give up after this many consecutive responses without media.
@@ -254,6 +313,9 @@ impl SabrStream {
             last_seek: Instant::now(),
             reemit_init: false,
             empty_streak: 0,
+            starved_streak: 0,
+            redirected_from: None,
+            broken: 0,
             finished: false,
             stats: SabrStats::default(),
             max_empty_responses: 30,
@@ -320,13 +382,57 @@ impl SabrStream {
     /// `None` (default) = download mode: the playhead is assumed to sit at the end of what we hold,
     /// so the server keeps sending.
     pub fn set_player_time(&mut self, ms: Option<i64>) {
-        self.player_time_override = ms;
+        self.player_time_override = ms.map(|ms| self.within(ms));
+    }
+
+    /// `ms` within the video: not before it, and not at or past its end.
+    fn within(&self, ms: i64) -> i64 {
+        let ms = ms.max(0);
+        match self.cfg.duration_ms as i64 {
+            d if d > 0 && ms >= d => (d - SEEK_END_MS).max(0),
+            _ => ms,
+        }
+    }
+
+    /// Goes on with a new `/player` response of the same client and video (the server asked for
+    /// one, or the old one's URL expires): the next request has its URL and config, and what is
+    /// buffered, the cookie and the formats' state stay. An error leaves the stream as it was.
+    pub fn swap_session(&mut self, pr: &Value) -> Result<()> {
+        let mut cfg = SabrConfig::from_player_response(pr, self.cfg.client.clone(), &self.cfg.user_agent)?;
+        if cfg.video_id != self.cfg.video_id {
+            bail!("SABR: new session of another video ({})", cfg.video_id);
+        }
+        let adaptive = pr["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        for t in self.tracks() {
+            // The same encode: its segments are the ones the buffered ones go on with.
+            if !adaptive.iter().filter_map(SabrFormat::from_json).any(|f| f.id == t.fmt.id) {
+                bail!("SABR: new session without the format {}", t.fmt.itag());
+            }
+        }
+        cfg.url = crate::gvhosts::avoiding_failed(&cfg.url);
+        cfg.po_token = self.cfg.po_token.take();
+        cfg.extra_headers = std::mem::take(&mut self.cfg.extra_headers);
+        cfg.duration_ms = self.cfg.duration_ms;
+        self.cfg = cfg;
+        self.redirected_from = None;
+        self.backoff_ms = 0;
+        self.empty_streak = 0;
+        self.starved_streak = 0;
+        self.broken = 0;
+        self.stats.sessions += 1;
+        Ok(())
+    }
+
+    /// When the stream's URL expires (its `expire`, seconds since 1970).
+    pub fn expires_at(&self) -> Option<u64> {
+        let (_, q) = self.cfg.url.split_once('?')?;
+        q.split('&').find_map(|kv| kv.strip_prefix("expire="))?.parse().ok()
     }
 
     /// Client-side seek: forgets buffered ranges and continues from `ms`. Cached init segments are
     /// re-emitted with the next batch so a flushed decoder pipeline can restart.
     pub fn seek(&mut self, ms: i64) {
-        self.base_ms = ms.max(0);
+        self.base_ms = self.within(ms);
         for t in self.tracks_mut() {
             t.runs.clear();
         }
@@ -335,6 +441,7 @@ impl SabrStream {
         }
         self.reemit_init = true;
         self.empty_streak = 0;
+        self.starved_streak = 0;
         self.backoff_ms = 0; // a seek does not wait out the old pacing delay
         self.finished = false;
         self.last_seek = Instant::now();
@@ -490,6 +597,53 @@ impl SabrStream {
         self.backoff_ms
     }
 
+    /// Takes the wait over: the caller waits it out itself (and can end it for a seek or a stop,
+    /// where the next poll would sleep through them).
+    pub fn take_backoff_ms(&mut self) -> u64 {
+        let ms = std::mem::take(&mut self.backoff_ms);
+        self.stats.backoff_ms_total += ms;
+        ms
+    }
+
+    /// How far the slowest unfinished track is buffered ahead of the playhead.
+    fn ahead_ms(&self) -> i64 {
+        let pos = self.player_time();
+        self.tracks().filter(|t| !t.done()).map(|t| t.buffered_end(pos) - pos).min().unwrap_or(i64::MAX)
+    }
+
+    /// Every unfinished track has media up to within [`END_SHORT_MS`] of the stated length.
+    fn ends_short(&self) -> bool {
+        let d = self.cfg.duration_ms as i64;
+        d > 0 && self.tracks().all(|t| t.done() || t.runs.last().is_some_and(|r| r.end_ms >= d - END_SHORT_MS))
+    }
+
+    /// An answer without media came while little is buffered: what it means, after a few.
+    fn starved(&mut self) -> Result<()> {
+        self.starved_streak += 1;
+        if self.starved_streak >= END_ANSWERS && self.ends_short() {
+            eprintln!("[sabr] no more media near the end: taken as the end");
+            self.finished = true;
+        } else if self.starved_streak >= PENDING_ANSWERS && self.stats.protection_status == StreamProtectionStatus::ATTESTATION_PENDING {
+            return Err(SabrFailure::AttestationPending.into());
+        } else if self.starved_streak >= STARVED_ANSWERS {
+            return Err(SabrFailure::NoProgress.into());
+        }
+        Ok(())
+    }
+
+    /// Moves to another host than the one that failed: the second one its URL names, else the one
+    /// that redirected here. False when there is none left.
+    fn leave_host(&mut self) -> bool {
+        crate::gvhosts::mark_failed(&self.cfg.url);
+        let next = crate::gvhosts::fallback_url(&self.cfg.url)
+            .filter(|u| !crate::gvhosts::is_failed(u))
+            .or_else(|| self.redirected_from.take().filter(|u| !crate::gvhosts::is_failed(u)));
+        let Some(next) = next else { return false };
+        self.cfg.url = next;
+        self.broken = 0;
+        true
+    }
+
     /// One request/response round (after sleeping any pending backoff; redirects are followed).
     /// An empty result with `!is_finished()` means the server is pacing: the client is far enough
     /// ahead of the reported playhead. Call again later (after moving the playhead).
@@ -508,9 +662,7 @@ impl SabrStream {
             return Ok(out);
         }
         if self.backoff_ms > 0 {
-            std::thread::sleep(Duration::from_millis(self.backoff_ms));
-            self.stats.backoff_ms_total += self.backoff_ms;
-            self.backoff_ms = 0;
+            std::thread::sleep(Duration::from_millis(self.take_backoff_ms()));
         }
         let before = out.len();
         let mut redirects = 0;
@@ -541,7 +693,17 @@ impl SabrStream {
         }
         if out.len() > before || self.finished {
             self.empty_streak = 0;
+            self.starved_streak = 0;
         } else {
+            if self.ahead_ms() < STARVED_MS {
+                if let Err(e) = self.starved() {
+                    self.reemit_init |= reemit;
+                    return Err(e);
+                }
+                if self.finished {
+                    return Ok(out);
+                }
+            }
             self.empty_streak += 1;
             self.stats.empty_responses += 1;
             if self.backoff_ms == 0 {
@@ -573,15 +735,11 @@ impl SabrStream {
             // No answer (SmartTube 2026-12-20): the server's network is skipped for a while and
             // the request goes to the second host the URL names, as after a redirect.
             Err(e) if crate::gvhosts::is_unanswered(&e) => {
-                crate::gvhosts::mark_failed(&self.cfg.url);
-                match crate::gvhosts::fallback_url(&self.cfg.url).filter(|f| !crate::gvhosts::is_failed(f)) {
-                    Some(f) => {
-                        eprintln!("[sabr] no answer from the media server, moving to its second host: {e:#}");
-                        self.cfg.url = f;
-                        return Ok(true);
-                    }
-                    None => return Err(e),
+                if !self.leave_host() {
+                    return Err(e);
                 }
+                eprintln!("[sabr] no answer from the media server, moving to another host: {e:#}");
+                return Ok(true);
             }
             Err(e) => return Err(e),
         };
@@ -589,11 +747,27 @@ impl SabrStream {
         if !status.is_success() {
             return Err(SabrFailure::Http(status.as_u16()).into());
         }
+        let mime = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        if mime.starts_with("text/") {
+            return Err(SabrFailure::NotUmp(mime).into());
+        }
         let mut parser = UmpParser::new();
         let mut rx = ResponseState::default();
         let mut chunk = vec![0u8; 64 * 1024];
+        let before = out.len();
         loop {
-            let n = resp.read(&mut chunk).context("SABR read")?;
+            let n = match resp.read(&mut chunk).context("SABR read") {
+                Ok(n) => n,
+                Err(e) => {
+                    // The connection broke, or the media crawled until the time limit. Twice in a
+                    // row without one whole segment: the next request goes to another host.
+                    self.broken = if out.len() > before { 0 } else { self.broken + 1 };
+                    if self.broken >= 2 && self.leave_host() {
+                        eprintln!("[sabr] the media server keeps breaking off, moving to another host");
+                    }
+                    return Err(e);
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -606,6 +780,11 @@ impl SabrStream {
         if parser.pending() != 0 {
             bail!("SABR: truncated UMP response ({} bytes left)", parser.pending());
         }
+        self.broken = 0;
+        // Told only once the whole answer is read: media can come along with it.
+        if rx.attestation_required && out.len() == before && !rx.redirected {
+            return Err(SabrFailure::AttestationRequired.into());
+        }
         Ok(rx.redirected)
     }
 
@@ -614,7 +793,10 @@ impl SabrStream {
         match ptype {
             part::FORMAT_INITIALIZATION_METADATA => {
                 let m = FormatInitializationMetadata::decode(data)?;
-                if let Some(t) = self.track_by_itag(m.format_id.itag) {
+                if self.is_foreign(m.video_id.as_deref()) {
+                    return Ok(());
+                }
+                if let Some(t) = self.track_of(m.format_id.itag, m.format_id.xtags.as_deref()) {
                     t.initialized = true;
                     if m.end_segment_number > 0 {
                         t.end_segment = Some(m.end_segment_number);
@@ -628,6 +810,12 @@ impl SabrStream {
                 let h = MediaHeader::decode(data)?;
                 if h.compression != 0 {
                     bail!("SABR: compressed media segments are not supported");
+                }
+                // Another video's media (an ad): never into this one's decoder.
+                if self.is_foreign(h.video_id.as_deref()) {
+                    eprintln!("[sabr] media of another video skipped");
+                    rx.headers.remove(&h.header_id);
+                    return Ok(());
                 }
                 rx.headers.insert(h.header_id, (h, Vec::new()));
             }
@@ -658,7 +846,11 @@ impl SabrStream {
             part::SABR_REDIRECT => {
                 let url = decode_redirect(data)?;
                 if !url.is_empty() {
-                    self.cfg.url = url;
+                    // Not onto a network that failed lately, unless its other host is the one
+                    // that redirects here (it would again).
+                    let other = crate::gvhosts::avoiding_failed(&url);
+                    let to = if crate::gvhosts::same_network(&other, &self.cfg.url) { url } else { other };
+                    self.redirected_from = Some(std::mem::replace(&mut self.cfg.url, to));
                     self.stats.redirects += 1;
                     rx.redirected = true;
                 }
@@ -680,10 +872,9 @@ impl SabrStream {
             part::STREAM_PROTECTION_STATUS => {
                 let s = StreamProtectionStatus::decode(data)?;
                 self.stats.protection_status = s.status;
-                // PENDING rides along with normally served media; only REQUIRED is terminal.
-                if s.status == StreamProtectionStatus::ATTESTATION_REQUIRED {
-                    return Err(SabrFailure::AttestationRequired.into());
-                }
+                // PENDING rides along with normally served media, until the media stops (see
+                // `starved`); REQUIRED ends the stream once an answer has none.
+                rx.attestation_required = s.status == StreamProtectionStatus::ATTESTATION_REQUIRED;
             }
             part::SABR_CONTEXT_UPDATE => {
                 let u = SabrContextUpdate::decode(data)?;
@@ -715,19 +906,34 @@ impl SabrStream {
                     self.player_time_override = Some(self.base_ms);
                 }
             }
+            // UMP's own types are all small: this is another kind of answer, or a read out of step.
+            t if t > 100 => {
+                let head: Vec<String> = data.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                return Err(SabrFailure::NotUmp(format!("part {t} of {} bytes: {}", data.len(), head.join(" "))).into());
+            }
             _ => {} // SELECTABLE_FORMATS, REQUEST_IDENTIFIER, END_OF_TRACK, hints...: nothing to do
         }
         Ok(())
     }
 
-    fn track_by_itag(&mut self, itag: i32) -> Option<&mut TrackState> {
-        self.tracks_mut().find(|t| t.fmt.itag() == itag)
+    /// The track of a format the server names. Dubbed audio repeats the original's itag: the
+    /// xtags tell them apart where the server gives them.
+    fn track_of(&mut self, itag: i32, xtags: Option<&str>) -> Option<&mut TrackState> {
+        let xtags = xtags.filter(|x| !x.is_empty());
+        self.tracks_mut().find(|t| t.fmt.itag() == itag && xtags.is_none_or(|x| x == t.fmt.id.xtags.as_deref().unwrap_or("")))
+    }
+
+    /// Whether the server names another video than this one.
+    fn is_foreign(&self, video_id: Option<&str>) -> bool {
+        video_id.is_some_and(|v| !v.is_empty() && !self.cfg.video_id.is_empty() && v != self.cfg.video_id)
     }
 
     fn finish_segment(&mut self, h: MediaHeader, data: Vec<u8>, out: &mut Vec<Segment>) {
         let itag = h.itag();
-        let (start_ms, duration_ms) = h.timing_ms();
-        let Some(t) = self.track_by_itag(itag) else {
+        let (start_ms, mut duration_ms) = h.timing_ms();
+        let total_ms = self.cfg.duration_ms as i64;
+        let xtags = h.format_id.as_ref().and_then(|f| f.xtags.clone()).or_else(|| h.xtags.clone());
+        let Some(t) = self.track_of(itag, xtags.as_deref()) else {
             return; // a companion format we did not ask for
         };
         if h.is_init_seg {
@@ -747,6 +953,11 @@ impl SabrStream {
         if t.has(seq) {
             return; // duplicate
         }
+        if duration_ms <= 0 {
+            // No length: a buffered range that doesn't grow has the server send the same segment
+            // again for good.
+            duration_ms = t.end_segment.filter(|n| *n > 0 && total_ms > 0).map_or(SEGMENT_MS, |n| (total_ms / n).max(1));
+        }
         t.add(seq, start_ms, duration_ms);
         out.push(Segment { track: t.fmt.track, itag, sequence: seq, start_ms, duration_ms, data, is_init: false });
     }
@@ -757,6 +968,7 @@ impl SabrStream {
 pub struct ResponseState {
     headers: HashMap<u32, (MediaHeader, Vec<u8>)>,
     redirected: bool,
+    attestation_required: bool,
 }
 
 #[cfg(test)]
@@ -887,8 +1099,8 @@ mod tests {
         let mut w = Writer::new();
         w.int(1, 3);
         let mut rx = ResponseState::default();
-        let e = s.process_part(part::STREAM_PROTECTION_STATUS, &w.finish(), &mut rx, &mut Vec::new()).unwrap_err();
-        assert!(matches!(e.downcast_ref::<SabrFailure>(), Some(SabrFailure::AttestationRequired)));
+        s.process_part(part::STREAM_PROTECTION_STATUS, &w.finish(), &mut rx, &mut Vec::new()).unwrap();
+        assert!(rx.attestation_required);
         let mut w = Writer::new();
         w.msg(1, |w| {
             w.string(1, "tok");
@@ -908,6 +1120,216 @@ mod tests {
         s.cfg.url = "not a url".into();
         assert!(s.poll_segments().is_err());
         assert!(s.reemit_init);
+    }
+
+    /// A media server on this PC: answers each request with the next of `answers` (content type,
+    /// body), closing the connection after half of a body marked broken.
+    fn server(answers: Vec<(&'static str, Vec<u8>, bool)>) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/videoplayback?a=1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (mime, body, broken) in answers {
+                let (mut c, _) = l.accept().unwrap();
+                let (mut got, mut b) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = c.read(&mut b).unwrap();
+                    got.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    let Some(head) = text.find("\r\n\r\n") else { continue };
+                    let len: usize = text.split("content-length: ").nth(1).unwrap().split("\r\n").next().unwrap().parse().unwrap();
+                    if String::from_utf8_lossy(&got[..head]).len() == head && got.len() >= head + 4 + len {
+                        break;
+                    }
+                }
+                let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(if broken { &body[..body.len() / 2] } else { &body });
+            }
+        });
+        url
+    }
+
+    const UMP: &str = "application/vnd.yt-ump";
+
+    fn protection(status: i64) -> Vec<u8> {
+        let (mut body, mut w) = (Vec::new(), Writer::new());
+        w.int(1, status);
+        write_part(&mut body, part::STREAM_PROTECTION_STATUS, &w.finish());
+        body
+    }
+
+    fn both(seq: i64, start: i64) -> Vec<u8> {
+        let mut body = Vec::new();
+        segment_parts(&mut body, 0, 137, false, seq, start, b"video");
+        segment_parts(&mut body, 1, 140, false, seq, start, b"audio");
+        body
+    }
+
+    fn failure(e: &anyhow::Error) -> &SabrFailure {
+        e.downcast_ref::<SabrFailure>().unwrap_or_else(|| panic!("{e:#}"))
+    }
+
+    /// Polls without the waits between the answers.
+    fn poll(s: &mut SabrStream) -> Result<Vec<Segment>> {
+        s.take_backoff_ms();
+        s.poll_segments()
+    }
+
+    #[test]
+    fn attestation_ends_the_stream_only_once_the_media_stops() {
+        let mut s = stream();
+        let mut with_media = protection(3);
+        with_media.extend(both(1, 0));
+        s.cfg.url = server(vec![(UMP, with_media, false), (UMP, protection(3), false)]);
+        assert_eq!(poll(&mut s).unwrap().len(), 2, "the media that came along is kept");
+        let e = poll(&mut s).unwrap_err();
+        assert!(matches!(failure(&e), SabrFailure::AttestationRequired) && failure(&e).is_final());
+
+        // Pending: normal while media comes and while the server paces, a wall once starved.
+        let mut s = stream();
+        s.cfg.duration_ms = 600_000;
+        let mut a = vec![(UMP, [protection(2), both(1, 0), both(2, 5000)].concat(), false)];
+        a.extend((0..8).map(|_| (UMP, protection(2), false)));
+        s.cfg.url = server(a);
+        s.set_player_time(Some(0));
+        assert_eq!(poll(&mut s).unwrap().len(), 4);
+        for _ in 0..5 {
+            assert!(poll(&mut s).unwrap().is_empty(), "10 s ahead: pacing");
+        }
+        s.set_player_time(Some(6000));
+        assert!(poll(&mut s).is_ok() && poll(&mut s).is_ok());
+        assert!(matches!(failure(&poll(&mut s).unwrap_err()), SabrFailure::AttestationPending));
+    }
+
+    #[test]
+    fn a_track_that_ends_short_is_the_end_and_a_stuck_one_an_error() {
+        let mut s = stream(); // 10 s long
+        s.cfg.url = server(std::iter::once((UMP, both(1, 0), false)).chain((0..3).map(|_| (UMP, Vec::new(), false))).collect());
+        s.set_player_time(Some(4000));
+        assert_eq!(poll(&mut s).unwrap().len(), 2);
+        assert!(poll(&mut s).is_ok() && !s.is_finished());
+        assert!(poll(&mut s).is_ok() && !s.is_finished());
+        assert!(poll(&mut s).unwrap().is_empty() && s.is_finished());
+
+        let mut s = stream();
+        s.cfg.duration_ms = 600_000;
+        s.cfg.url = server((0..8).map(|_| (UMP, Vec::new(), false)).collect());
+        s.set_player_time(Some(0));
+        for _ in 0..7 {
+            assert!(poll(&mut s).unwrap().is_empty());
+        }
+        assert!(matches!(failure(&poll(&mut s).unwrap_err()), SabrFailure::NoProgress));
+    }
+
+    #[test]
+    fn answers_that_are_not_media() {
+        let mut s = stream();
+        s.cfg.url = server(vec![("text/html; charset=utf-8", b"<!DOCTYPE html>".to_vec(), false), (UMP, { let mut b = Vec::new(); write_part(&mut b, 900, b"ab"); b }, false)]);
+        assert!(matches!(failure(&poll(&mut s).unwrap_err()), SabrFailure::NotUmp(m) if m.starts_with("text/html")));
+        assert!(matches!(failure(&poll(&mut s).unwrap_err()), SabrFailure::NotUmp(m) if m == "part 900 of 2 bytes: 61 62"));
+    }
+
+    #[test]
+    fn a_broken_answer_keeps_its_whole_segments() {
+        let mut s = stream();
+        let mut body = both(1, 0);
+        segment_parts(&mut body, 2, 137, false, 2, 5000, &vec![7; 4000]);
+        s.cfg.url = server(vec![(UMP, body, true), (UMP, both(2, 5000), false)]);
+        assert_eq!(poll(&mut s).unwrap().len(), 2);
+        let next = poll(&mut s).unwrap();
+        assert_eq!(next.iter().map(|x| x.sequence).collect::<Vec<_>>(), [2, 2]);
+    }
+
+    #[test]
+    fn a_new_session_goes_on_with_what_is_buffered() {
+        let mut s = stream();
+        run(&mut s, &both(1, 0));
+        s.cookie = Some(b"cookie".to_vec());
+        s.backoff_ms = 9000;
+        let pr = |video: &str, lmt: &str| {
+            serde_json::json!({
+                "videoDetails": { "videoId": video },
+                "playerConfig": { "mediaCommonConfig": { "mediaUstreamerRequestConfig": { "videoPlaybackUstreamerConfig": "BAUG" } } },
+                "streamingData": { "serverAbrStreamingUrl": "https://z.googlevideo.com/videoplayback?expire=1799999999&c=3", "adaptiveFormats": [
+                    { "itag": 137, "lastModified": "1", "mimeType": "video/mp4" }, { "itag": 140, "lastModified": lmt, "mimeType": "audio/mp4" },
+                ] },
+            })
+        };
+        assert!(s.swap_session(&pr("other", "1")).is_err());
+        assert!(s.swap_session(&pr("abc", "2")).is_err(), "encoded anew: other segments");
+        assert!(s.cfg.url.contains("x.googlevideo"), "left as it was");
+        s.swap_session(&pr("abc", "1")).unwrap();
+        assert_eq!((s.expires_at(), s.cfg.ustreamer_config.as_slice()), (Some(1_799_999_999), &[4u8, 5, 6][..]));
+        assert_eq!((s.backoff_ms, s.cookie.as_deref(), s.buffered_until(Track::Video)), (0, Some(&b"cookie"[..]), Some(5000)));
+
+        let reload = SabrFailure::ReloadPlayerResponse { token: Some("t".into()) };
+        assert!(reload.wants_session() && reload.reload_token() == Some("t"));
+        assert!(SabrFailure::Http(403).wants_session() && !SabrFailure::Http(500).wants_session() && !SabrFailure::NoProgress.wants_session());
+    }
+
+    #[test]
+    fn a_failed_host_is_left_for_the_other_or_the_one_that_redirected() {
+        let on = |net: &str| format!("https://rr1---{net}.googlevideo.com/videoplayback?a=1");
+        let redirect = |url: &str| {
+            let (mut body, mut w) = (Vec::new(), Writer::new());
+            w.string(1, url);
+            write_part(&mut body, part::SABR_REDIRECT, &w.finish());
+            body
+        };
+        let mut s = stream();
+        s.cfg.url = on("sn-sabr-a");
+        run(&mut s, &redirect(&on("sn-sabr-b")));
+        assert_eq!(s.cfg.url, on("sn-sabr-b"));
+        assert!(s.leave_host());
+        assert_eq!(s.cfg.url, on("sn-sabr-a"), "its target failed: back where it came from");
+        assert!(!s.leave_host(), "nowhere left");
+        // A redirect onto the failed network goes to its other host.
+        let mut s = stream();
+        run(&mut s, &redirect(&(on("sn-sabr-b") + "&mn=sn-sabr-b,sn-sabr-c&fvip=2")));
+        assert!(s.cfg.url.starts_with("https://r2---sn-sabr-c."), "{}", s.cfg.url);
+        // Unless that is the one redirecting.
+        let mut s = stream();
+        s.cfg.url = on("sn-sabr-c");
+        run(&mut s, &redirect(&(on("sn-sabr-b") + "&mn=sn-sabr-b,sn-sabr-c&fvip=2")));
+        assert!(s.cfg.url.starts_with("https://rr1---sn-sabr-b."), "{}", s.cfg.url);
+    }
+
+    #[test]
+    fn foreign_media_and_missing_lengths() {
+        let mut s = stream();
+        s.video.as_mut().unwrap().end_segment = Some(4);
+        s.audio.as_mut().unwrap().fmt.id.xtags = Some("lang=hu".into());
+        let mut body = Vec::new();
+        let mut seg = |id: i64, video: &str, itag: i64, xtags: &str, time: Option<TimeRange>| {
+            let mut w = Writer::new();
+            w.int(1, id).string(2, video).int(3, itag).int(9, 1).int(11, 2000);
+            if !xtags.is_empty() {
+                w.string(5, xtags);
+            }
+            if let Some(t) = time {
+                w.msg(15, |w| t.encode(w));
+            }
+            write_part(&mut body, part::MEDIA_HEADER, &w.finish());
+            write_part(&mut body, part::MEDIA, &[id as u8, 1, 2]);
+            write_part(&mut body, part::MEDIA_END, &[id as u8]);
+        };
+        seg(0, "advert", 137, "", None);
+        seg(1, "abc", 140, "lang=de", None);
+        // A start in the time range, no length anywhere: 10 s over 4 segments.
+        seg(2, "abc", 137, "", Some(TimeRange { start_ticks: 0, duration_ticks: 0, timescale: 1000 }));
+        seg(3, "abc", 140, "lang=hu", Some(TimeRange { start_ticks: 9000, duration_ticks: 45_000, timescale: 9000 }));
+        let (out, _) = run(&mut s, &body);
+        let got: Vec<_> = out.iter().map(|x| (x.itag, x.start_ms, x.duration_ms)).collect();
+        assert_eq!(got, [(137, 2000, 2500), (140, 1000, 5000)]);
+    }
+
+    #[test]
+    fn a_seek_past_the_end_stays_inside() {
+        let mut s = stream();
+        s.seek(10_000);
+        assert_eq!(s.player_time(), 9500);
+        s.set_player_time(Some(99_000));
+        assert_eq!(s.player_time(), 9500);
     }
 
     #[test]

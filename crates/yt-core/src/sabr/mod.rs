@@ -28,6 +28,12 @@
 //! (which we cannot mint); [`SabrStream::set_po_token`] is there for when one is available.
 //! NewTube measured IOS/ANDROID_VR returning ATTESTATION_REQUIRED for positions ≥ ~60 s, VISIONOS
 //! is not walled.
+//!
+//! Measured again 2026-12-27 (`live_how_far`, 8 runs, download mode): IOS and ANDROID_VR stop at
+//! 62 s every time (attestation required; ANDROID_VR just answers without media), VISIONOS in 3 of
+//! the 8. The TV client, signed in or not, gets 41 formats with URLs and no SABR URL. So SABR is
+//! still no replacement for direct URLs; an attestation demand ends the stream and the app then
+//! asks the TV client (`player.rs`, `refused`). Live streams are not done over SABR.
 
 pub mod client;
 pub mod formats;

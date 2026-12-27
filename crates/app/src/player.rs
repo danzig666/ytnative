@@ -823,7 +823,7 @@ impl Player {
 
     /// Main thread. Unloads the pipeline (if any) and destroys the video window.
     pub fn stop(&mut self) {
-        self.refused |= matches!(&self.status.lock().unwrap().phase, Phase::Failed(e) if e.contains("HTTP 403") || e.contains("HTTP 410"));
+        self.refused |= matches!(&self.status.lock().unwrap().phase, Phase::Failed(e) if e.contains("HTTP 403") || e.contains("HTTP 410") || e.contains("SABR: attestation") || e.contains("until attestation"));
         self.gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.handoff.lock().unwrap().take();
         if self.feed.active() {

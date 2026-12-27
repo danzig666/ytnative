@@ -466,3 +466,123 @@ fn live_matrix() {
         }
     }
 }
+
+/// How far into a video each client's SABR goes: downloads up to `SABR_UNTIL` s (default 200) and
+/// prints where and how it stopped. The TV client's URL gets its `n` challenge solved first.
+#[test]
+#[ignore]
+fn live_how_far() {
+    crate::paths::set_data_dir("C:/Download/prog/ytnative".into());
+    let http = http();
+    let cfg = bootstrap::fetch(&http).unwrap();
+    let api = Api { http: &http, cfg: &cfg };
+    let visitor = cfg.visitor_data.clone().unwrap_or_default();
+    let token = crate::auth::load(&http).unwrap().map(|t| t.access_token);
+    let until: i64 = std::env::var("SABR_UNTIL").ok().and_then(|s| s.parse().ok()).unwrap_or(200) * 1000;
+    let run = |label: &str, pr: Result<Value>, client: ClientInfo, ua: &str| {
+        let r = (|| -> Result<String> {
+            let pr = pr?;
+            let st = &pr["playabilityStatus"];
+            if st["status"] != "OK" {
+                bail!("{} {}", st["status"], st["reason"]);
+            }
+            let adaptive = pr["streamingData"]["adaptiveFormats"].as_array().context("no formats")?;
+            let v = best_video(adaptive, VideoCodec::H264, 720).context("no h264")?;
+            let a = best_audio(adaptive, AudioCodec::Aac).context("no aac")?;
+            let itag = |f: &Value| f["itag"].as_i64().map(|i| i as i32);
+            let mut s = SabrStream::from_player_response(http.clone(), &pr, client, ua, itag(v), itag(a))?;
+            s.max_empty_responses = 4;
+            let t0 = Instant::now();
+            let mut end = 0;
+            let why = loop {
+                match s.next_segments() {
+                    Ok(_) => end = s.buffered_until(Track::Video).unwrap_or(0).min(s.buffered_until(Track::Audio).unwrap_or(0)),
+                    Err(e) => break format!("{e:#}"),
+                }
+                if s.is_finished() {
+                    break "finished".into();
+                }
+                if end >= until {
+                    break "reached".into();
+                }
+            };
+            Ok(format!("{} s, {why}; {:?} {:?}", end / 1000, t0.elapsed(), s.stats))
+        })();
+        println!("HOWFAR {label}: {}", r.unwrap_or_else(|e| format!("ERR {e:#}")));
+    };
+    let vis = ClientInfo::from_innertube(&Client::VisionOs.context(&cfg).0).unwrap();
+    run("VISIONOS", api.player(Client::VisionOs, &video_id(), None), vis, Client::VisionOs.user_agent());
+    for (label, ctx, id, ua) in extra_clients(&visitor).into_iter().take(2) {
+        run(label, raw_player(&http, &ctx, id, &ua, &visitor, None), ClientInfo::from_innertube(&ctx).unwrap(), &ua);
+    }
+    let profile = Client::Profile(crate::clients::builtin().get("tv_signed_in").unwrap());
+    let player = crate::jsc::Player::load(&http, cfg.player_url.as_deref().unwrap()).unwrap();
+    for bearer in [None, token.as_deref()] {
+        let pr = api.player_as(profile, &video_id(), bearer, player.signature_timestamp, None).and_then(|mut pr| {
+            let mut f = vec![json!({ "url": pr["streamingData"]["serverAbrStreamingUrl"] })];
+            let n = crate::jsc::decipher_formats(&player, &mut f)?;
+            println!("TV signed in={}: SABR url solved {n}, formats {}", bearer.is_some(), pr["streamingData"]["adaptiveFormats"].as_array().map_or(0, Vec::len));
+            pr["streamingData"]["serverAbrStreamingUrl"] = f[0]["url"].clone();
+            Ok(pr)
+        });
+        std::thread::sleep(std::time::Duration::from_secs(3)); // refused for ~2 s after the response
+        let ci = ClientInfo::from_innertube(&profile.context(&cfg).0).unwrap();
+        run(if bearer.is_some() { "TV signed in" } else { "TV signed out" }, pr, ci, profile.user_agent());
+    }
+}
+
+/// A second player response swapped in midway: the segments go on without a gap or a repeat.
+#[test]
+#[ignore]
+fn live_new_session_midway() {
+    let http = http();
+    let cfg = bootstrap::fetch(&http).unwrap();
+    let api = Api { http: &http, cfg: &cfg };
+    let pr = api.player(Client::VisionOs, &video_id(), None).unwrap();
+    let client = ClientInfo::from_innertube(&Client::VisionOs.context(&cfg).0).unwrap();
+    let mut s = SabrStream::from_player_response(http.clone(), &pr, client, Client::VisionOs.user_agent(), Some(298), Some(140)).unwrap();
+    println!("expires in {} s", s.expires_at().unwrap() as i64 - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64);
+    let mut seqs: [Vec<i64>; 2] = Default::default();
+    let mut take = |s: &mut SabrStream| {
+        for x in s.next_segments().unwrap().iter().filter(|x| !x.is_init) {
+            seqs[(x.track == Track::Audio) as usize].push(x.sequence);
+        }
+    };
+    take(&mut s);
+    take(&mut s);
+    let old = s.cfg.url.clone();
+    s.swap_session(&api.player_again(Client::VisionOs, &video_id(), None).unwrap()).unwrap();
+    assert_ne!(old, s.cfg.url);
+    take(&mut s);
+    take(&mut s);
+    println!("video {:?}, audio {:?}", seqs[0], seqs[1]);
+    for q in &seqs {
+        assert!(q.len() > 2 && q.iter().copied().eq(1..=q.len() as i64), "{q:?}");
+    }
+}
+
+/// A dubbed track repeats the original's itag: its segments must be told apart by the xtags.
+#[test]
+#[ignore]
+fn live_dubbed_track() {
+    let http = http();
+    let cfg = bootstrap::fetch(&http).unwrap();
+    let api = Api { http: &http, cfg: &cfg };
+    let id = std::env::var("SABR_DUBBED").unwrap_or_else(|_| "0e3GPea1Tyg".into());
+    let pr = api.player(Client::VisionOs, &id, None).unwrap();
+    let adaptive = pr["streamingData"]["adaptiveFormats"].as_array().unwrap();
+    let tracks: Vec<&str> = adaptive.iter().filter(|f| f["itag"] == 140).filter_map(|f| f["audioTrack"]["id"].as_str()).collect();
+    println!("audio tracks: {tracks:?}");
+    let other = adaptive
+        .iter()
+        .find(|f| f["itag"] == 140 && f["audioTrack"]["audioIsDefault"].as_bool() != Some(true) && f["audioTrack"]["id"].is_string())
+        .expect("no dubbed track");
+    let track = other["audioTrack"]["id"].as_str().unwrap();
+    let v = best_video(adaptive, VideoCodec::H264, 720).unwrap()["itag"].as_i64().unwrap() as i32;
+    let client = ClientInfo::from_innertube(&Client::VisionOs.context(&cfg).0).unwrap();
+    let mut s = SabrStream::from_player_response_track(http.clone(), &pr, client, Client::VisionOs.user_agent(), Some(v), Some(140), Some(track)).unwrap();
+    let segs = [s.next_segments().unwrap(), s.next_segments().unwrap()].concat();
+    let n = segs.iter().filter(|x| x.track == Track::Audio && !x.is_init).count();
+    println!("{track}: {n} audio segments, {} bytes; xtags {:?}", s.stats.bytes, s.audio_format().unwrap().id.xtags);
+    assert!(n > 0);
+}

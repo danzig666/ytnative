@@ -571,10 +571,14 @@ impl MediaHeader {
         self.format_id.as_ref().map(|f| f.itag).filter(|&i| i != 0).unwrap_or(self.itag)
     }
 
-    /// (start, duration) in ms, preferring the precise `time_range`.
+    /// (start, duration) in ms, preferring the precise `time_range`; each from the other place
+    /// when that one doesn't give it (ANDROID_VR has both only there, others one of them).
     pub fn timing_ms(&self) -> (i64, i64) {
         match &self.time_range {
-            Some(t) if t.timescale > 0 => (t.start_ms(), t.duration_ms()),
+            Some(t) if t.timescale > 0 => {
+                let or = |a: i64, b: i64| if a > 0 { a } else { b };
+                (or(t.start_ms(), self.start_ms), or(t.duration_ms(), self.duration_ms))
+            }
             _ => (self.start_ms, self.duration_ms),
         }
     }

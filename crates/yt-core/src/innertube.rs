@@ -220,9 +220,31 @@ impl Api<'_> {
     /// `player_with` for a brand account: `page_id` goes along as `X-Goog-PageId` (with a token
     /// only; without one there is no account to pick a page of).
     pub fn player_as(&self, client: Client, video_id: &str, bearer: Option<&str>, signature_timestamp: Option<u32>, page_id: Option<&str>) -> Result<Value> {
+        self.player_request(client, video_id, bearer, signature_timestamp, page_id, None)
+    }
+
+    /// The signed-out `/player` request a SABR media server asked to make again, with the token it
+    /// gave for it (`reloadPlaybackContext`).
+    pub fn player_again(&self, client: Client, video_id: &str, reload_token: Option<&str>) -> Result<Value> {
+        self.player_request(client, video_id, None, None, None, reload_token)
+    }
+
+    fn player_request(
+        &self,
+        client: Client,
+        video_id: &str,
+        bearer: Option<&str>,
+        signature_timestamp: Option<u32>,
+        page_id: Option<&str>,
+        reload_token: Option<&str>,
+    ) -> Result<Value> {
         let mut playback = json!({ "html5Preference": "HTML5_PREF_WANTS" });
         if let Some(sts) = signature_timestamp {
             playback["signatureTimestamp"] = json!(sts);
+        }
+        let mut context = json!({ "contentPlaybackContext": playback });
+        if let Some(t) = reload_token {
+            context["reloadPlaybackContext"] = json!({ "reloadPlaybackParams": { "token": t } });
         }
         let headers: Vec<(&str, &str)> = page_id.filter(|_| bearer.is_some()).map(|p| ("X-Goog-PageId", p)).into_iter().collect();
         self.call_with(
@@ -230,7 +252,7 @@ impl Api<'_> {
             "player",
             json!({
                 "videoId": video_id,
-                "playbackContext": { "contentPlaybackContext": playback },
+                "playbackContext": context,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             }),
