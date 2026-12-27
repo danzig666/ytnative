@@ -1738,7 +1738,7 @@ impl Screen<YtHost> for PlayerScreen {
             }
             // The chapter being played, at the right end of that line, in the room the line leaves.
             if let Some(w) = &ex.watch {
-                if let Some(i) = yt_core::watch::chapter_at(&w.chapters, st.position_ms) {
+                if let Some(i) = yt_core::watch::chapter_at(&w.chapters, self.seek_target.unwrap_or(st.position_ms)) {
                     let room = 1824.0 - (bx + 48.0);
                     if room > 120.0 {
                         let t = format!("\u{25B6} {}", w.chapters[i].title);
@@ -1953,10 +1953,19 @@ impl Screen<YtHost> for PlayerScreen {
                 ui::text_raw(p, &format!("\u{25BC}  {below}"), 960.0, 1030.0, 24, ui::DIM, ui::ALIGN_CENTER, false);
             }
         }
+        let mut toast_y = 540.0; // above the title and the controls
         if let Some((bar, frac)) = preview {
-            storyboard_preview(p, st, self.seek_target.unwrap_or(st.position_ms), bar, frac);
+            let at = self.seek_target.unwrap_or(st.position_ms);
+            let frame_top = storyboard_preview(p, st, at, bar, frac);
+            // The chapter there, over the frame. Without a frame just above the bar, when the
+            // title's line (which names it too) is away.
+            if let Some(over) = frame_top.or(compact.then_some(bar.y - 36.0)) {
+                if let Some(top) = seek_chapter(p, f.measure, st, at, bar, frac, over) {
+                    toast_y = top - 90.0;
+                }
+            }
         }
-        common::toast_at(p, cx, 540.0); // above the title and the controls
+        common::toast_at(p, cx, toast_y);
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::VideoPlane
@@ -1987,27 +1996,47 @@ pub(crate) fn subscribed_now(cx: &Cx<'_, YtHost>) -> bool {
 }
 
 /// The storyboard frame at `at_ms` (the playhead, or the seek waiting for OK), above the seek
-/// bar (while seeking).
-fn storyboard_preview(p: plx_ui::Painter, st: &crate::host::PlayerView, at_ms: u64, bar: Rect, frac: f32) {
+/// bar (while seeking). Returns its top edge, `None` for a video without a storyboard.
+fn storyboard_preview(p: plx_ui::Painter, st: &crate::host::PlayerView, at_ms: u64, bar: Rect, frac: f32) -> Option<f32> {
     let ex = &st.extras;
-    if let Some(level) = yt_core::storyboard::best_level(&ex.levels, 320) {
-        let fr = yt_core::storyboard::frame_at(level, at_ms, st.duration_ms);
-        let (tex, tw, th) = plx_ui::tex::resolve_wh_on(1, &fr.sheet_url, 0, 0, false);
-        // The frame's own shape (a vertical video's is tall), within 384x216.
-        let k = (384.0 / fr.w.max(1) as f32).min(216.0 / fr.h.max(1) as f32);
-        let (pw, ph) = (fr.w as f32 * k, fr.h as f32 * k);
-        let px = (bar.x + bar.w * frac - pw / 2.0).clamp(bar.x, bar.x + bar.w - pw);
-        let r = Rect::new(px, bar.y - ph - 40.0, pw, ph);
-        ui::fill(p, Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 10.0, ui::WHITE);
-        if tex != 0 && tw > 0.0 && th > 0.0 {
-            // plx's uv is [u, v, width, height] (`Rect::cover_uv`), in the sheet's pixels.
-            let uv = [fr.x as f32 / tw, fr.y as f32 / th, fr.w as f32 / tw, fr.h as f32 / th];
-            p.tex_uv(tex, uv, r, 8.0, ui::dimmed(ui::WHITE));
-        } else {
-            ui::fill(p, r, 8.0, [0.1, 0.1, 0.12, 1.0]);
-        }
-        ui::text(p, &ui::fmt_time(at_ms), r.x + r.w / 2.0, r.y + r.h - 44.0, 28, ui::WHITE, ui::ALIGN_CENTER, true);
+    let level = yt_core::storyboard::best_level(&ex.levels, 320)?;
+    let fr = yt_core::storyboard::frame_at(level, at_ms, st.duration_ms);
+    let (tex, tw, th) = plx_ui::tex::resolve_wh_on(1, &fr.sheet_url, 0, 0, false);
+    // The frame's own shape (a vertical video's is tall), within 384x216.
+    let k = (384.0 / fr.w.max(1) as f32).min(216.0 / fr.h.max(1) as f32);
+    let (pw, ph) = (fr.w as f32 * k, fr.h as f32 * k);
+    let px = (bar.x + bar.w * frac - pw / 2.0).clamp(bar.x, bar.x + bar.w - pw);
+    let r = Rect::new(px, bar.y - ph - 40.0, pw, ph);
+    ui::fill(p, Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 10.0, ui::WHITE);
+    if tex != 0 && tw > 0.0 && th > 0.0 {
+        // plx's uv is [u, v, width, height] (`Rect::cover_uv`), in the sheet's pixels.
+        let uv = [fr.x as f32 / tw, fr.y as f32 / th, fr.w as f32 / tw, fr.h as f32 / th];
+        p.tex_uv(tex, uv, r, 8.0, ui::dimmed(ui::WHITE));
+    } else {
+        ui::fill(p, r, 8.0, [0.1, 0.1, 0.12, 1.0]);
     }
+    ui::text(p, &ui::fmt_time(at_ms), r.x + r.w / 2.0, r.y + r.h - 44.0, 28, ui::WHITE, ui::ALIGN_CENTER, true);
+    Some(r.y - 4.0)
+}
+
+/// The name of the chapter at `at_ms` on a dark plate that ends above `over`, centred on the
+/// playhead as far as the bar's ends allow. Returns the plate's top edge.
+fn seek_chapter(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, st: &crate::host::PlayerView, at_ms: u64, bar: Rect, frac: f32, over: f32) -> Option<f32> {
+    let w = st.extras.watch.as_ref()?;
+    let name = w.chapters[yt_core::watch::chapter_at(&w.chapters, at_ms)?].title.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let r = chapter_plate(ui::text_width(m, name, 30, true), bar, frac, over);
+    ui::fill(p, r, 14.0, [0.0, 0.0, 0.0, 0.78]);
+    ui::text_cut(p, m, name, r.x + r.w / 2.0, r.y + 9.0, r.w - 48.0, 30, ui::WHITE, ui::ALIGN_CENTER, true);
+    Some(r.y)
+}
+
+/// Where that plate goes for a name `text_w` wide.
+fn chapter_plate(text_w: f32, bar: Rect, frac: f32, over: f32) -> Rect {
+    let (w, h) = (text_w.min(1000.0) + 48.0, 54.0);
+    Rect::new((bar.x + bar.w * frac - w / 2.0).clamp(bar.x, bar.x + bar.w - w), over - 12.0 - h, w, h)
 }
 
 // ---- The YouTube player style -------------------------------------------------------------------
@@ -2104,7 +2133,7 @@ impl PlayerScreen {
         // Where a seek waiting for OK goes, else the playhead.
         let shown_ms = self.seek_target.unwrap_or(st.position_ms);
         let left = ui::fmt_time(shown_ms);
-        let chapter = w.and_then(|w| yt_core::watch::chapter_at(&w.chapters, st.position_ms).map(|i| format!(" \u{2022} {}", w.chapters[i].title)));
+        let chapter = w.and_then(|w| yt_core::watch::chapter_at(&w.chapters, shown_ms).map(|i| format!(" \u{2022} {}", w.chapters[i].title)));
         if st.live {
             let behind = st.live_edge_ms.saturating_sub(st.position_ms);
             let r = Rect::new(1824.0 - 92.0, time_y - 2.0, 92.0, 36.0);
@@ -3207,7 +3236,21 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod seek_tests {
-    use super::PlayerScreen;
+    use super::{chapter_plate, PlayerScreen, Rect};
+
+    #[test]
+    fn the_seek_chapter_stays_within_the_bar_and_over_the_frame() {
+        let bar = Rect::new(96.0, 898.0, 1728.0, 12.0);
+        for text_w in [40.0, 500.0, 3000.0] {
+            for frac in [0.0, 0.3, 1.0] {
+                let r = chapter_plate(text_w, bar, frac, 638.0);
+                assert!(r.x >= bar.x && r.x + r.w <= bar.x + bar.w + 0.01, "{text_w} {frac}: {} {}", r.x, r.w);
+                assert!(r.y + r.h < 638.0);
+            }
+        }
+        let r = chapter_plate(200.0, bar, 0.5, 638.0);
+        assert_eq!(r.x + r.w / 2.0, 960.0, "centred on the playhead");
+    }
 
     #[test]
     fn a_held_seek_speeds_up_every_second_as_smarttube() {
