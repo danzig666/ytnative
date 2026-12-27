@@ -760,6 +760,20 @@ impl Store {
         }
     }
 
+    /// Takes a video's cards out of the pages of the playlist it was removed from (#93).
+    pub fn remove_playlist_cards(&mut self, playlist_id: &str, video_id: &str) {
+        for (k, f) in self.feeds.iter_mut() {
+            let FeedKey::Browse { id, .. } = k else { continue };
+            if id.strip_prefix("VL").unwrap_or(id) != playlist_id {
+                continue;
+            }
+            while let Some(i) = f.cards.iter().position(|c| c.video_id() == Some(video_id)) {
+                f.remove_card(i);
+                f.gen += 1;
+            }
+        }
+    }
+
     /// Loading more of the row that asked with `token` (row `row` then) failed: it stops asking
     /// (until the feed reloads). No other row is touched, whatever stands at `row` now.
     pub fn fail_shelf(&mut self, k: &FeedKey, row: usize, token: &str) {
@@ -1293,6 +1307,23 @@ mod tests {
         let pl = FeedKey::browse("VLxyz", None);
         assert_eq!(pl.channel_sort(), None);
         assert_eq!(pl.channel_id(), None);
+    }
+
+    #[test]
+    fn a_video_taken_out_of_a_playlist_leaves_only_that_playlists_page() {
+        let mut st = Store::new(Settings::default());
+        let (wl, other, home) = (FeedKey::browse("VLWL", None), FeedKey::browse("VLPL1", None), FeedKey::Section(Section::Home));
+        for k in [&wl, &other, &home] {
+            st.apply(k, home_page(), false);
+        }
+        let gen = st.feed(&wl).unwrap().gen;
+        st.remove_playlist_cards("WL", "b");
+        let shown = |k: &FeedKey| st.cards(k).iter().map(|c| c.item.id.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&wl), ["a", "c", "d", "e"]);
+        assert_eq!(st.feed(&wl).unwrap().shelves[1].range, 2..4, "the rows stay in step");
+        assert_ne!(st.feed(&wl).unwrap().gen, gen);
+        assert_eq!(shown(&other).len(), 5);
+        assert_eq!(shown(&home).len(), 5);
     }
 
     #[test]

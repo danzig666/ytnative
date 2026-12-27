@@ -4309,6 +4309,10 @@ impl Rig<YtHost> for AppRig {
                             }
                             o.contains = *add;
                         }
+                        // Taken out: its card leaves the playlist's page at once, as with the card's own menu.
+                        if !*add {
+                            self.store.remove_playlist_cards(playlist_id, video_id);
+                        }
                     }
                     _ => {}
                 }

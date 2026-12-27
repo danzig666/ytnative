@@ -1,1 +1,2 @@
 - New: while seeking, the title of the chapter you are seeking to is shown above the preview picture. In the YouTube-style player, the chapter beside the time now also follows the seek when "Confirm seeking with OK" is on
+- Fixed: a video removed from the open playlist with "Save to playlist…" now disappears from the page right away. Thanks @pspzockerscene for the report (#93)
