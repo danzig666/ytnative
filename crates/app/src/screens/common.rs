@@ -108,18 +108,17 @@ pub fn open_card(card: &Card, fx: &mut Effects<'_, YtHost>) {
         (Some(Endpoint::Watch { video_id, playlist_id, .. }), _) if !video_id.is_empty() => {
             YtArg::Player { video_id: video_id.clone(), playlist: playlist_id.clone() }
         }
-        (Some(Endpoint::Watch { playlist_id: Some(pl), .. }), _) => YtArg::Feed(FeedKey::Browse { id: format!("VL{pl}"), params: None }),
-        (Some(Endpoint::Browse { browse_id, params }), _) => YtArg::Feed(FeedKey::browse(browse_id, params.clone())),
         (Some(Endpoint::Search { query, params }), _) => YtArg::Feed(FeedKey::Search { query: query.clone(), params: params.clone() }),
         (None, ItemKind::Video | ItemKind::Short | ItemKind::Live | ItemKind::Upcoming) => {
             YtArg::Player { video_id: card.item.id.clone(), playlist: None }
         }
-        (None, ItemKind::Channel) => YtArg::Feed(FeedKey::Browse { id: card.item.id.clone(), params: None }),
-        (None, ItemKind::Playlist | ItemKind::Mix) => YtArg::Feed(FeedKey::Browse { id: format!("VL{}", card.item.id), params: None }),
-        _ => {
-            fx.push(Fx::App(YtFx::Toast("Can't open this item".into())));
-            return;
-        }
+        _ => match card.opens() {
+            Some(k) => YtArg::Feed(k),
+            None => {
+                fx.push(Fx::App(YtFx::Toast("Can't open this item".into())));
+                return;
+            }
+        },
     };
     fx.push(Fx::Nav(NavOp::Push(arg)));
 }

@@ -329,6 +329,19 @@ impl Card {
     }
 }
 
+impl Card {
+    /// The list page a channel's, playlist's or Library card opens.
+    pub fn opens(&self) -> Option<FeedKey> {
+        match (&self.item.endpoint, self.item.kind) {
+            (Some(Endpoint::Watch { video_id, playlist_id: Some(pl), .. }), _) if video_id.is_empty() => Some(FeedKey::Browse { id: format!("VL{pl}"), params: None }),
+            (Some(Endpoint::Browse { browse_id, params }), _) => Some(FeedKey::browse(browse_id, params.clone())),
+            (None, ItemKind::Channel) => Some(FeedKey::Browse { id: self.item.id.clone(), params: None }),
+            (None, ItemKind::Playlist | ItemKind::Mix) => Some(FeedKey::Browse { id: format!("VL{}", self.item.id), params: None }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Feed {
     pub title: String,
@@ -547,6 +560,13 @@ impl Store {
 
     pub fn cards(&self, k: &FeedKey) -> &[Card] {
         self.feeds.get(k).map(|f| f.cards.as_slice()).unwrap_or(&[])
+    }
+
+    /// The name of the page `k` where YouTube's answer gives none (a playlist, the Library's
+    /// lists): that of a card which opens it, or of its sidebar pin (#98).
+    pub fn page_name(&self, k: &FeedKey) -> Option<&str> {
+        let pinned = self.settings.pinned.iter().filter(|(_, id, params)| FeedKey::browse(id, params.clone()) == *k).map(|p| p.0.as_str());
+        self.feeds.values().flat_map(|f| f.cards.iter()).filter(|c| c.opens().as_ref() == Some(k)).map(|c| c.title.as_str()).chain(pinned).find(|t| !t.trim().is_empty())
     }
 
     pub fn card(&self, elem: u32) -> Option<&Card> {
@@ -1441,6 +1461,22 @@ mod tests {
         st.resume.set_position("exact", 1500, 2400);
         st.refresh_local_progress(Some("exact"));
         assert_eq!(st.resume_point("exact"), Some(1_488_000), "62% of 40 minutes, near this TV's 1500 s");
+    }
+
+    /// A page YouTube names nowhere has the name of the card that opens it, or of its pin (#98).
+    #[test]
+    fn a_page_is_named_by_its_card() {
+        let mut st = Store::new(Settings::default());
+        let card = |title: &str, kind, endpoint| Item { kind, id: title.to_lowercase(), title: title.into(), endpoint: Some(endpoint), ..Default::default() };
+        let music = Endpoint::Browse { browse_id: "FEmy_music".into(), params: Some("p".into()) };
+        let list = Endpoint::Watch { video_id: String::new(), playlist_id: Some("PL1".into()), params: None };
+        let items = vec![card("Music", ItemKind::Playlist, music), card("Road trip", ItemKind::Playlist, list)];
+        st.apply(&FeedKey::Section(Section::Library), Page { shelves: vec![Shelf { items, ..Default::default() }], ..Default::default() }, false);
+        assert_eq!(st.page_name(&FeedKey::browse("FEmy_music", Some("p".into()))), Some("Music"));
+        assert_eq!(st.page_name(&FeedKey::browse("FEmy_music", None)), None, "another list of that page");
+        assert_eq!(st.page_name(&FeedKey::browse("VLPL1", None)), Some("Road trip"));
+        st.settings.pinned.push(("Pinned".into(), "VLPL2".into(), None));
+        assert_eq!(st.page_name(&FeedKey::browse("VLPL2", None)), Some("Pinned"));
     }
 
     #[test]

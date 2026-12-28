@@ -95,12 +95,15 @@ pub struct FeedScreen {
     /// Opened from the sidebar (a pinned item or a channel group): Left from the leftmost card or
     /// button goes back to it.
     sidebar: bool,
+    /// The page's name from the card that opened it ([`crate::store::Store::page_name`]), kept:
+    /// that card's list may load again meanwhile.
+    named: std::cell::RefCell<Option<String>>,
 }
 
 impl FeedScreen {
     pub fn new(entry: EntryId, key: FeedKey) -> Self {
         let top = grid_top(&key);
-        FeedScreen { entry, state: State(format!("{key:?}")), key, grid: Grid::new(entry, spec(top)), sidebar: false }
+        FeedScreen { entry, state: State(format!("{key:?}")), key, grid: Grid::new(entry, spec(top)), sidebar: false, named: Default::default() }
     }
     pub fn from_sidebar(mut self) -> Self {
         self.sidebar = true;
@@ -238,6 +241,16 @@ impl FeedScreen {
             // YouTube's own pages come back with English names ("History", "Watch later"), which
             // the table translates; a channel's name and a playlist on this TV are shown as they are.
             return if self.channel().is_some() || matches!(self.key, FeedKey::Local(_)) { t } else { tr(&t).to_string() };
+        }
+        if let FeedKey::Browse { id, .. } = &self.key {
+            let mut named = self.named.borrow_mut();
+            if named.is_none() {
+                *named = cx.views.store.page_name(&self.key).map(str::to_string);
+            }
+            if let Some(name) = named.clone() {
+                // YouTube's own lists have names the table knows; a playlist's or a channel's stays.
+                return if id.starts_with("FE") || id == "VLWL" || id == "VLLL" { tr(&name).to_string() } else { name };
+            }
         }
         match &self.key {
             FeedKey::Search { query, .. } => tr("Results for \u{201C}{}\u{201D}").replace("{}", query),

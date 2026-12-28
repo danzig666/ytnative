@@ -1,0 +1,1 @@
+- Fixed: the pages opened from the Library (Music, a playlist, ...) show their own name at the top instead of "Channel" or "Playlist". Thanks @pspzockerscene for the report (#98)
