@@ -48,15 +48,19 @@ fn closes(over_since: Option<u32>, now_ms: u32) -> bool {
 }
 
 /// The live chat of the video playing can be opened: the option is on and the video is live.
-/// Gives (video id, the chat's first continuation when the player's watch page had one; the TV
-/// watch page usually has none, and the chat looks it up itself).
-pub fn available(cx: &Cx<'_, YtHost>) -> Option<(String, Option<String>)> {
-    let s = &cx.views.store.settings;
-    let st = cx.views.player;
+pub fn offered(store: &crate::store::Store, st: &crate::host::PlayerView) -> bool {
+    let s = &store.settings;
     // Only engine B tells a live stream from its playback; on the system player the card it was
     // opened from does.
-    let live = st.live || cx.views.store.card_is_live(&st.video_id);
-    if !s.live_chat || s.child_mode || cx.views.store.kids || !live || st.video_id.is_empty() {
+    let live = st.live || store.card_is_live(&st.video_id);
+    s.live_chat && !s.child_mode && !store.kids && live && !st.video_id.is_empty()
+}
+
+/// The live chat to open, when it is [`offered`]: (video id, the chat's first continuation when the player's watch page had one; the TV
+/// watch page usually has none, and the chat looks it up itself).
+pub fn available(cx: &Cx<'_, YtHost>) -> Option<(String, Option<String>)> {
+    let st = cx.views.player;
+    if !offered(cx.views.store, st) {
         return None;
     }
     let token = st.extras.watch.as_ref().filter(|w| w.video_id == st.video_id).and_then(|w| w.live_chat_continuation.clone());

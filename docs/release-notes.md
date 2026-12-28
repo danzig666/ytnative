@@ -1,2 +1,3 @@
 - Fixed: the pages opened from the Library (Music, a playlist, ...) show their own name at the top instead of "Channel" or "Playlist". Thanks @pspzockerscene for the report (#98)
 - New: rewinding a live stream shows preview pictures and how far behind live you are (−1:10:25), in both player styles, and the seek bar shows where you are in the stream. A colour button can be set to "back to live" (Settings > Remote control). Thanks @diggerhire for the suggestion (#86)
+- Fixed: a colour button set to "comments" opens the live chat on a live stream, as the button in the player does, instead of an empty comments panel. Pressed again, it closes the chat

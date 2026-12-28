@@ -1477,6 +1477,11 @@ fn replace_player(d: &mut Dispatcher<YtHost>, arg: YtArg, after: &mut Option<Aft
     }
 }
 
+/// The panel `name` is one the colour-button action `act` opens (and closes when pressed again).
+fn opened_by(act: &str, name: &str) -> bool {
+    name == act || (act == "comments" && name == "live chat")
+}
+
 fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
     match act {
         "search" if rig.store.settings.child_mode => {}
@@ -1515,9 +1520,9 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
             rig.store.toast = Some((format!("{}x", R[i]), rig.now_ms + 2500));
         }
         // Pressed again: the comments (replies included) or the chapters close.
-        "comments" | "chapters" if d.surfaces_up().iter().any(|(_, n)| *n == act) => {
+        "comments" | "chapters" if d.surfaces_up().iter().any(|(_, n)| opened_by(act, n)) => {
             for (entry, name) in d.surfaces_up().into_iter().rev() {
-                if name == act {
+                if opened_by(act, name) {
                     d.request(MachineId::Nav, NavOp::Dismiss(entry));
                 }
             }
@@ -1543,7 +1548,9 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
                 if rig.store.settings.child_mode || rig.store.kids {
                     return;
                 }
-                d.request(MachineId::Nav, NavOp::Present(YtArg::Comments(video_id)));
+                // A live stream has its chat instead of comments.
+                let chat = screens::live_chat::offered(&rig.store, &rig.player_view);
+                d.request(MachineId::Nav, NavOp::Present(if chat { YtArg::LiveChat } else { YtArg::Comments(video_id) }));
             } else {
                 d.request(MachineId::Nav, NavOp::Push(YtArg::Info));
             }
