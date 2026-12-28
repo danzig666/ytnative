@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SSDP_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const DIAL_ST: &str = "urn:dial-multiscreen-org:service:dial:1";
@@ -108,6 +108,12 @@ pub fn serve_pages(port: u16, pages: TextPages) -> Result<DialServer> {
     start_server(cfg, false, |_| {})
 }
 
+/// How often the SSDP group is joined anew: after the network dropped or changed (Wi-Fi, standby)
+/// the old membership can be dead with the socket still open, and phones no longer find the TV.
+const SSDP_RENEW: Duration = Duration::from_secs(60);
+/// The same after a failed join (no network yet).
+const SSDP_RETRY: Duration = Duration::from_secs(3);
+
 fn start_server(cfg: DialConfig, dial: bool, on_launch: impl Fn(LaunchRequest) + Send + Sync + 'static) -> Result<DialServer> {
     let stop = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind(("0.0.0.0", cfg.http_port)).with_context(|| format!("DIAL: bind TCP {}", cfg.http_port))?;
@@ -163,8 +169,23 @@ fn start_server(cfg: DialConfig, dial: bool, on_launch: impl Fn(LaunchRequest) +
         let (stop, state) = (stop.clone(), state.clone());
         std::thread::Builder::new().name("dial-ssdp".into()).spawn(move || {
             let mut buf = [0u8; 2048];
+            let mut renew = Instant::now() + SSDP_RENEW;
             while !stop.load(Ordering::SeqCst) {
-                let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                if Instant::now() >= renew {
+                    let _ = sock.leave_multicast_v4(&SSDP_ADDR, &Ipv4Addr::UNSPECIFIED);
+                    let joined = sock.join_multicast_v4(&SSDP_ADDR, &Ipv4Addr::UNSPECIFIED).is_ok();
+                    renew = Instant::now() + if joined { SSDP_RENEW } else { SSDP_RETRY };
+                }
+                let (n, from) = match sock.recv_from(&mut buf) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        // Not the read timeout: an error that comes back at once must not spin.
+                        if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        continue;
+                    }
+                };
                 let msg = String::from_utf8_lossy(&buf[..n]);
                 if !is_dial_search(&msg) {
                     continue;

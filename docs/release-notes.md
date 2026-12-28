@@ -3,3 +3,4 @@
 - Fixed: a colour button set to "comments" opens the live chat on a live stream, as the button in the player does, instead of an empty comments panel. Pressed again, it closes the chat
 - Fixed: comments and titles written with a mark on every letter (such as a wavy underline) showed the marks beside the letters, and boxes
 - Fixed: a video removed from Watch later or a playlist opened from the Library now disappears from the page right away. "Hide watched videos" for Watch later also works there. Thanks @pspzockerscene for the report (#93)
+- Improved: phones should find the TV in their cast list again after its network connection dropped or changed
