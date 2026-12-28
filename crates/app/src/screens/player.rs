@@ -1685,9 +1685,10 @@ impl Screen<YtHost> for PlayerScreen {
                     None => s.subtitle_bottom_offset as f32,
                 };
                 SUB_STYLE.with(|c| c.set(match s.subtitle_style.as_str() { "shadow" => 1, "box" => 2, _ => 0 }));
-                let face = match s.subtitle_font.as_str() { "sans" => 1, "serif" => 2, "mono" => 3, "roboto" => 4, _ => 0 };
-                // Bold faces are 1..4, regular ones 5..8; -1 is the app font's regular weight.
-                SUB_FACE.with(|c| c.set(match (face, s.subtitle_bold) { (0, true) => 0, (0, false) => -1, (f, true) => f, (f, false) => f + 4 }));
+                let face = match s.subtitle_font.as_str() { "sans" => 1, "serif" => 2, "mono" => 3, "roboto" => 4, crate::settings::GOOGLE_FONT if plx_gfx::text::user_face_draws(&cue.text) => 9, _ => 0 };
+                // Bold faces are 1..4, regular ones 5..8; 9 and 10 are the Google font's (a caption it
+                // lacks letters for is in the app font); -1 is the app font's regular weight.
+                SUB_FACE.with(|c| c.set(match (face, s.subtitle_bold) { (0, true) => 0, (0, false) => -1, (9, false) => 10, (f, true) => f, (f, false) => f + 4 }));
                 let ink = ui::subtitle_colour_named(&s.subtitle_color).unwrap_or(ui::WHITE);
                 if ui::comments_open() {
                     // On the shrunk video beside the comments.
@@ -3215,7 +3216,7 @@ fn draw_caption_at(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, te
 thread_local! {
     /// The subtitle style for this frame's captions (0 outline, 1 shadow, 2 box).
     static SUB_STYLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    /// The subtitle face (0 app font, 1..=4 the subtitle fonts).
+    /// The subtitle face (0 app font, the others as `ui::text_face` takes them).
     static SUB_FACE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
@@ -3281,6 +3282,8 @@ fn cap_text(p: plx_ui::Painter, s: &str, x: f32, y: f32, size: i32, ink: [f32; 4
             ui::text_raw(p, s, x, y, size, ink, ui::ALIGN_CENTER, false);
         }
         face => {
+            // Any font can be the Google one: its letters stand where the app font's would.
+            let y = if face >= 9 { plx_gfx::text::baseline_y(size, ui::face_bits(face), size, 1, y) } else { y };
             ui::text_face(p, s, x, y, size, ink, ui::ALIGN_CENTER, face);
         }
     }

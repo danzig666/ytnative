@@ -462,8 +462,10 @@ pub struct Settings {
     pub subtitle_color: String,
     /// "outline", "shadow" or "box".
     pub subtitle_style: String,
-    /// Subtitle font: "default", "sans", "serif", "mono", "roboto".
+    /// Subtitle font: one of [`SUB_FONTS`], or [`GOOGLE_FONT`].
     pub subtitle_font: String,
+    /// The Google Fonts family downloaded for the subtitles ("": none), see `google_font`.
+    pub subtitle_google_font: String,
     /// Bold subtitles (off: the font's regular weight).
     pub subtitle_bold: bool,
     /// Background opacity 0..=100.
@@ -705,6 +707,7 @@ impl Default for Settings {
             subtitle_size: 44,
             subtitle_style: "outline".into(),
             subtitle_font: "default".into(),
+            subtitle_google_font: String::new(),
             subtitle_bold: false,
             subtitle_bottom_offset: 90,
             subtitle_color: "white".into(),
@@ -814,6 +817,42 @@ impl Default for Settings {
 }
 
 /// What the card row ytnative publishes to the TV's home shows.
+/// The subtitle fonts that come with the app.
+pub const SUB_FONTS: &[&str] = &["default", "sans", "serif", "mono", "roboto"];
+/// `subtitle_font` for the family of `subtitle_google_font`.
+pub const GOOGLE_FONT: &str = "google";
+
+impl Settings {
+    /// The values `subtitle_font` can take: the Google font once there is one.
+    pub fn sub_fonts(&self) -> Vec<&'static str> {
+        SUB_FONTS.iter().copied().chain((!self.subtitle_google_font.is_empty()).then_some(GOOGLE_FONT)).collect()
+    }
+
+    pub fn sub_font_index(&self) -> usize {
+        self.sub_fonts().iter().position(|v| *v == self.subtitle_font).unwrap_or(0)
+    }
+
+    pub fn step_sub_font(&mut self, dir: i32) {
+        let fonts = self.sub_fonts();
+        self.subtitle_font = fonts[(self.sub_font_index() as i32 + dir).rem_euclid(fonts.len() as i32) as usize].into();
+    }
+
+    /// A subtitle font as it is shown (to translate; a family's name is not in the table).
+    pub fn sub_font_label(&self, font: &str) -> String {
+        if font == GOOGLE_FONT { self.subtitle_google_font.clone() } else { font.to_string() }
+    }
+
+    /// The downloaded family becomes the subtitle font ("": it goes, and the font with it).
+    pub fn set_google_font(&mut self, name: &str) {
+        self.subtitle_google_font = name.to_string();
+        if !name.is_empty() {
+            self.subtitle_font = GOOGLE_FONT.into();
+        } else if self.subtitle_font == GOOGLE_FONT {
+            self.subtitle_font = SUB_FONTS[0].into();
+        }
+    }
+}
+
 impl Settings {
     /// The background as its option names it (`ui::BACKGROUNDS`): black is a setting of its own,
     /// as it was the only choice once.

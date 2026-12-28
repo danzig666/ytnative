@@ -4,3 +4,4 @@
 - Fixed: comments and titles written with a mark on every letter (such as a wavy underline) showed the marks beside the letters, and boxes
 - Fixed: a video removed from Watch later or a playlist opened from the Library now disappears from the page right away. "Hide watched videos" for Watch later also works there. Thanks @pspzockerscene for the report (#93)
 - Improved: phones should find the TV in their cast list again after its network connection dropped or changed
+- New: subtitles in any font of Google Fonts: type its name in Settings > Subtitles > "Google Font for subtitles" and the app downloads it. Thanks @CaptechOmar for the suggestion (#99)

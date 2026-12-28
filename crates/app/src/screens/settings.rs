@@ -125,6 +125,9 @@ const CARD_MENU_NOTE: &str = "The card menu opens when you hold OK on a video, c
 /// The "Card menu" page: room above its rows for what a card menu is and how to edit it.
 const NOTE_H: f32 = 104.0;
 
+/// Typed on the keyboard, under the same words.
+pub const GOOGLE_FONT_LABEL: &str = "Google Font for subtitles";
+
 type Get = fn(&Settings) -> String;
 type Change = fn(&mut Settings, i32);
 
@@ -417,10 +420,9 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 let i = C.iter().position(|c| *c == s.subtitle_color).unwrap_or(0) as i32;
                 s.subtitle_color = C[((i + d).rem_euclid(C.len() as i32)) as usize].into();
             }),
-            Opt("Font", |s| s.subtitle_font.clone(), |s, d| {
-                const F: &[&str] = &["default", "sans", "serif", "mono", "roboto"];
-                let i = F.iter().position(|x| *x == s.subtitle_font).unwrap_or(0) as i32;
-                s.subtitle_font = F[((i + d).rem_euclid(F.len() as i32)) as usize].into();
+            Opt("Font", |s| s.sub_font_label(&s.subtitle_font), |s, d| s.step_sub_font(d)),
+            Text(GOOGLE_FONT_LABEL, |s| if s.subtitle_google_font.is_empty() { crate::i18n::tr("none").into() } else { s.subtitle_google_font.clone() }, |s| {
+                crate::host::NamePurpose::GoogleFont(s.subtitle_google_font.clone())
             }),
             Opt("Bold", |s| on_off(s.subtitle_bold), |s, _| s.subtitle_bold = !s.subtitle_bold),
             Opt("Style", |s| s.subtitle_style.clone(), |s, d| {

@@ -255,7 +255,7 @@ fn setting_choices(act: &Act, s: &crate::settings::Settings) -> Option<(Vec<Stri
         Act::MaxQuality => (QUALITIES.iter().map(|q| format!("{q}p")).collect(), QUALITIES.iter().position(|q| *q == s.max_height).unwrap_or(2)),
         Act::SubSize => (SUB_SIZES.iter().map(|v| v.to_string()).collect(), SUB_SIZES.iter().position(|v| *v == s.subtitle_size).unwrap_or(2)),
         Act::SubColor => (SUB_COLORS.iter().map(|v| v.to_string()).collect(), SUB_COLORS.iter().position(|v| *v == s.subtitle_color).unwrap_or(0)),
-        Act::SubFont => (SUB_FONTS.iter().map(|v| v.to_string()).collect(), SUB_FONTS.iter().position(|v| *v == s.subtitle_font).unwrap_or(0)),
+        Act::SubFont => (s.sub_fonts().into_iter().map(|v| s.sub_font_label(v)).collect(), s.sub_font_index()),
         Act::SubStyle => (SUB_STYLES.iter().map(|v| v.to_string()).collect(), SUB_STYLES.iter().position(|v| *v == s.subtitle_style).unwrap_or(0)),
         Act::RepeatMode => (
             PlaybackMode::ALL.iter().map(|m| m.label().to_string()).collect(),
@@ -290,10 +290,7 @@ fn step_setting(act: &Act, s: &mut crate::settings::Settings, dir: i32) {
             let i = SUB_COLORS.iter().position(|v| *v == s.subtitle_color).unwrap_or(0);
             s.subtitle_color = SUB_COLORS[wrap(i, dir, SUB_COLORS.len())].into();
         }
-        Act::SubFont => {
-            let i = SUB_FONTS.iter().position(|v| *v == s.subtitle_font).unwrap_or(0);
-            s.subtitle_font = SUB_FONTS[wrap(i, dir, SUB_FONTS.len())].into();
-        }
+        Act::SubFont => s.step_sub_font(dir),
         Act::SubStyle => {
             let i = SUB_STYLES.iter().position(|v| *v == s.subtitle_style).unwrap_or(0);
             s.subtitle_style = SUB_STYLES[wrap(i, dir, SUB_STYLES.len())].into();
@@ -325,7 +322,6 @@ pub(crate) fn step_speed(current: f32, dir: i32) -> f32 {
 const SUB_SIZES: &[u32] = &[32, 38, 44, 52, 60, 72];
 const SUB_COLORS: &[&str] = &["white", "light gray", "gray", "dark gray", "yellow", "light yellow", "cyan", "green", "orange", "pink"];
 const SUB_STYLES: &[&str] = &["outline", "shadow", "box"];
-const SUB_FONTS: &[&str] = &["default", "sans", "serif", "mono", "roboto"];
 
 /// Card-menu item kinds, in the default order, with their settings labels.
 pub const CARD_ITEMS: [(&str, &str); 23] = [
@@ -1018,7 +1014,7 @@ impl MenuScreen {
             Act::SubSize => format!("{}  \u{203A}", s.subtitle_size),
             Act::SubColor => format!("{}  \u{203A}", crate::i18n::tr(&s.subtitle_color)),
             Act::SubBold => format!("{}  \u{203A}", crate::i18n::tr(if s.subtitle_bold { "On" } else { "Off" })),
-            Act::SubFont => format!("{}  \u{203A}", crate::i18n::tr(&s.subtitle_font)),
+            Act::SubFont => format!("{}  \u{203A}", crate::i18n::tr(&s.sub_font_label(&s.subtitle_font))),
             Act::SubStyle => format!("{}  \u{203A}", crate::i18n::tr(&s.subtitle_style)),
             Act::RepeatMode => format!("{}  \u{203A}", crate::i18n::tr(s.playback_mode.label())),
             Act::VideoDetails => format!("{}  \u{203A}", crate::i18n::tr(if s.video_details { "On" } else { "Off" })),
@@ -1744,12 +1740,27 @@ mod tests {
     }
 
     #[test]
+    fn the_google_font_is_a_subtitle_font_while_there_is_one() {
+        let mut s = Settings::default();
+        s.set_google_font("Lobster");
+        let (names, at) = setting_choices(&Act::SubFont, &s).unwrap();
+        assert_eq!((names.last().map(String::as_str), at), (Some("Lobster"), names.len() - 1));
+        step_setting(&Act::SubFont, &mut s, 1);
+        assert_eq!(s.subtitle_font, "default");
+        step_setting(&Act::SubFont, &mut s, -1);
+        assert_eq!(s.subtitle_font, crate::settings::GOOGLE_FONT);
+        s.set_google_font("");
+        assert_eq!(s.subtitle_font, "default");
+        assert_eq!(setting_choices(&Act::SubFont, &s).unwrap().0.len(), names.len() - 1);
+    }
+
+    #[test]
     fn the_settings_defaults_are_values_the_rows_offer() {
         let s = Settings::default();
         assert!(QUALITIES.contains(&s.max_height), "max_height {}", s.max_height);
         assert!(SUB_SIZES.contains(&s.subtitle_size), "subtitle_size {}", s.subtitle_size);
         assert!(SUB_COLORS.contains(&s.subtitle_color.as_str()), "subtitle_color {}", s.subtitle_color);
-        assert!(SUB_FONTS.contains(&s.subtitle_font.as_str()), "subtitle_font {}", s.subtitle_font);
+        assert!(s.sub_fonts().contains(&s.subtitle_font.as_str()), "subtitle_font {}", s.subtitle_font);
         assert!(SUB_STYLES.contains(&s.subtitle_style.as_str()), "subtitle_style {}", s.subtitle_style);
         assert!(SPEEDS.contains(&s.speed));
     }

@@ -7,6 +7,7 @@
 pub mod aislist;
 pub mod cache;
 pub mod dearrow;
+pub mod google_fonts;
 pub mod oembed;
 pub mod ryd;
 pub mod sponsorblock;

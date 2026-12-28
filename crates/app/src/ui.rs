@@ -908,7 +908,8 @@ pub fn full_count(n: u64) -> String {
     out
 }
 
-/// [`text`] in an extra face (1..=8, the subtitle fonts: 1-4 bold, 5-8 regular).
+/// [`text`] in an extra face (1..=8, the subtitle fonts: 1-4 bold, 5-8 regular; 9 and 10 the
+/// Google font, bold and regular).
 pub fn text_face(p: Painter, s: &str, x: f32, y: f32, size: i32, col: [f32; 4], align: i32, face: i32) -> f32 {
     let col = dimmed(col);
     let Ok(c) = CString::new(s.replace('\0', "")) else { return 0.0 };
@@ -917,6 +918,9 @@ pub fn text_face(p: Painter, s: &str, x: f32, y: f32, size: i32, col: [f32; 4], 
 
 /// A subtitle face as the font engine takes it in place of the bold flag.
 pub fn face_bits(face: i32) -> i32 {
+    if face >= 9 {
+        return plx_gfx::text::user_face_bits(face == 9);
+    }
     (face.clamp(0, 8) << 4) | (face <= 4) as i32
 }
 

@@ -220,6 +220,7 @@ extern "C" {
     /// question rather than a device one.
     fn TTF_FontAscent(font: *mut TtfFont) -> c_int;
     fn TTF_FontHeight(font: *mut TtfFont) -> c_int;
+    fn TTF_CloseFont(font: *mut TtfFont);
     fn TTF_SetFontStyle(font: *mut TtfFont, style: c_int);
     fn TTF_SetFontHinting(font: *mut TtfFont, hinting: c_int);
     fn SDL_FreeSurface(surf: *mut SdlSurface);
@@ -375,9 +376,81 @@ static FONTS_B: [AtomicPtr<TtfFont>; FONT_SLOTS] =
 
 /// ytnative local change: extra faces (subtitle fonts), chosen by `bold >> 4` (1..=EXTRA_FACES);
 /// the low bit stays "bold". Every cache keys on the whole `bold` int, so faces never mix.
-pub const EXTRA_FACES: usize = 8;
+pub const EXTRA_FACES: usize = 10;
 static FONTS_X: [[AtomicPtr<TtfFont>; FONT_SLOTS]; EXTRA_FACES] =
     [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS] }; EXTRA_FACES];
+
+/// The last two extra faces, bold and regular: a font the viewer chose ([`set_user_face`]).
+const USER_BOLD: usize = 9;
+const USER_REGULAR: usize = 10;
+
+/// ytnative: the files of a font from outside the app, and what they can draw.
+pub struct UserFace {
+    bold: (std::path::PathBuf, plx_base::fontcov::Coverage),
+    regular: (std::path::PathBuf, plx_base::fontcov::Coverage),
+}
+
+impl UserFace {
+    /// Reads the fonts' character maps (for a worker: a large font takes a while).
+    pub fn load(bold: std::path::PathBuf, regular: std::path::PathBuf) -> Result<UserFace, String> {
+        let read = |p: std::path::PathBuf| plx_base::fontcov::of_file(&p).map(|c| (p, c)).map_err(|e| e.to_string());
+        Ok(UserFace { bold: read(bold)?, regular: read(regular)? })
+    }
+
+    fn covers(&self, cp: u32) -> bool {
+        self.bold.1.contains(cp) && self.regular.1.contains(cp)
+    }
+
+    /// The whole of `s` can be drawn in it: SDL2_ttf reaches no glyph above U+FFFF and shapes
+    /// nothing. Emoji and the notes around lyrics are other faces' to draw.
+    fn draws(&self, s: &str) -> bool {
+        s.chars().all(|c| {
+            let cp = c as u32;
+            let shaped = matches!(cp, 0x0590..=0x109F | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE);
+            c.is_whitespace() || c.is_control() || others_draw(cp) || (!shaped && cp <= 0xFFFF && self.covers(cp))
+        })
+    }
+}
+
+fn others_draw(cp: u32) -> bool {
+    matches!(cp, 0x2600..=0x27BF | 0x1F000..=0x1FAFF | 0x200B..=0x200F | 0xFE0E | 0xFE0F)
+}
+
+static USER_FACE: std::sync::Mutex<Option<std::sync::Arc<UserFace>>> = std::sync::Mutex::new(None);
+/// Goes into the `bold` of every string drawn in the user's face, so that no cache answers with
+/// the font before.
+static USER_GEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn user_face() -> Option<std::sync::Arc<UserFace>> {
+    USER_FACE.lock().unwrap().clone()
+}
+
+/// Main (render) thread: the user's face is this one from now on.
+pub fn set_user_face(face: Option<UserFace>) {
+    *USER_FACE.lock().unwrap() = face.map(std::sync::Arc::new);
+    USER_GEN.store((USER_GEN.load(Ordering::Relaxed) + 1) & 0x3F_FFFF, Ordering::Relaxed);
+    for slot in FONTS_X[USER_BOLD - 1..].iter().flatten() {
+        let f = slot.swap(std::ptr::null_mut(), Ordering::Relaxed);
+        if !f.is_null() {
+            unsafe { TTF_CloseFont(f) };
+        }
+    }
+}
+
+/// `s` can be drawn in the user's face.
+pub fn user_face_draws(s: &str) -> bool {
+    user_face().is_some_and(|f| f.draws(s))
+}
+
+/// The user's face in place of the bold flag.
+pub fn user_face_bits(bold: bool) -> c_int {
+    let face = if bold { USER_BOLD } else { USER_REGULAR } as c_int;
+    USER_GEN.load(Ordering::Relaxed) << 8 | face << 4 | bold as c_int
+}
+
+fn is_user_face(bold: c_int) -> bool {
+    matches!(((bold >> 4) & 0xf) as usize, USER_BOLD | USER_REGULAR)
+}
 
 /// File of extra face `n` (1-based) in the app dir.
 fn extra_face_file(n: usize) -> &'static str {
@@ -927,7 +1000,12 @@ unsafe fn font_at(sz: c_int, bold: c_int) -> *mut TtfFont {
         let slot = &FONTS_X[face - 1][szi];
         let mut f = slot.load(Ordering::Relaxed);
         if f.is_null() {
-            let path = CString::new(plx_base::paths::in_app_dir(extra_face_file(face)).into_os_string().into_encoded_bytes())
+            let file = match face {
+                USER_BOLD => user_face().map(|f| f.bold.0.clone()).unwrap_or_default(),
+                USER_REGULAR => user_face().map(|f| f.regular.0.clone()).unwrap_or_default(),
+                _ => plx_base::paths::in_app_dir(extra_face_file(face)),
+            };
+            let path = CString::new(file.into_os_string().into_encoded_bytes())
                 .unwrap_or_default();
             f = TTF_OpenFont(path.as_ptr(), szi as c_int);
             if f.is_null() {
@@ -1701,7 +1779,14 @@ impl Layout {
 
 /// THE layout decision, shared by the measure and the render so the width a label is laid out
 /// with is the width its texture has.
-fn layout(s: &str) -> Option<Layout> {
+///
+/// ytnative: a string in the user's face is split by what that face has ([`UserFace::draws`]:
+/// nothing in it reads right to left).
+fn layout(s: &str, bold: c_int) -> Option<Layout> {
+    if let Some(user) = is_user_face(bold).then(user_face).flatten() {
+        let covers = |l, cp| if l == Link::Base { user.covers(cp) } else { link_covers(l, cp) };
+        return split_runs_with(s, covers).map(Layout::Faces);
+    }
     if let Some(b) = crate::rtl::bidi(s) {
         let spans = bidi_spans_with(s, &b, link_covers);
         if !spans.is_empty() {
@@ -2247,7 +2332,7 @@ unsafe fn text_tex_miss(
     // boxes: the pre-chain result, which is a worse picture but never a missing one.
     let composed = std::str::from_utf8(s_bytes)
         .ok()
-        .and_then(|st| Some((st, layout(st)?)))
+        .and_then(|st| Some((st, layout(st, bold)?)))
         .and_then(|(st, l)| render_runs(st, &l, sz, bold));
     if let Some((px, w, h, rise)) = composed {
         let (ink_t, ink_b) = buf_ink_v(&px, w, h);
@@ -2524,7 +2609,7 @@ fn measure_native_bounds(s: &CStr, sz: c_int, bold: c_int) -> ((f32, f32), bool)
         let bytes = s.to_bytes();
         if let Some((st, l)) = std::str::from_utf8(bytes)
             .ok()
-            .and_then(|st| Some((st, layout(st)?)))
+            .and_then(|st| Some((st, layout(st, bold)?)))
         {
             let mut total = 0.0f32;
             let base=font_at(sz,bold);
@@ -3663,6 +3748,28 @@ mod tests {
         assert_eq!((r.n, r.at[0]), (1, (Link::Base, 0, s.len())));
         assert_eq!(drawn(&s).as_deref(), Some("You're absolutely right to click"));
         assert_eq!(drawn("soft\u{00AD}hyphen").as_deref(), Some("softhyphen"));
+    }
+
+    /// The viewer's own font draws a caption only when it has all its letters; emoji and the notes
+    /// around lyrics come from the other faces.
+    #[test]
+    fn a_users_face_draws_what_it_has_letters_for() {
+        let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg");
+        let user = UserFace::load(pkg.join("subfont-roboto.ttf"), pkg.join("subfont-roboto-regular.ttf")).unwrap();
+        for s in ["Plain text", "\u{266A} H\u{0151}s\u{00F6}k \u{266A}\nnext line", "\u{0416}\u{0443}\u{043A}", "nice \u{1F600}"] {
+            assert!(user.draws(s), "{s}");
+        }
+        for s in ["\u{65E5}\u{672C}", "mixed \u{0633}\u{0644}\u{0627}\u{0645}", "\u{0939}\u{093F}", "\u{1D400}"] {
+            assert!(!user.draws(s), "{s}");
+        }
+        assert!(UserFace::load(pkg.join("none.ttf"), pkg.join("subfont-roboto.ttf")).is_err());
+        let others = |l, cp| if l == Link::Base { user.covers(cp) } else { l == Link::Cjk };
+        let r = split_runs_with("\u{266A} \u{0151} \u{266A}", others).expect("notes of another face");
+        assert_eq!(r.at[..r.n].iter().map(|x| x.0).collect::<Vec<_>>(), [Link::Cjk, Link::Base, Link::Cjk]);
+        for bold in [true, false] {
+            assert!(is_user_face(user_face_bits(bold)) && (user_face_bits(bold) & 1 == 1) == bold);
+        }
+        assert!(!is_user_face(4 << 4 | 1) && !is_user_face(1));
     }
 
     fn split(s: &str) -> Option<Runs> {

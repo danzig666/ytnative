@@ -7,6 +7,7 @@ mod ai_channels;
 mod audio_only;
 mod ambient;
 mod christmas;
+mod google_font;
 mod crashtrace; // fatal-signal tracer -> /tmp/ytnative/crash.log (see `cargo xtask crash`)
 mod device;
 mod edge;

@@ -201,6 +201,8 @@ pub enum NamePurpose {
     RenameGroup(String, String),
     /// The proxy for the app's own traffic (the current one, to change it); empty = none.
     Proxy(String),
+    /// A Google Fonts family for the subtitles (the current one, to change it); empty = none.
+    GoogleFont(String),
 }
 
 /// Changes to the playlists on this TV (made at once on the main thread, saved in the
@@ -334,6 +336,8 @@ pub enum YtFx {
     VideoBeside(bool),
     Suggest(String),
     EditSettings(Box<dyn FnOnce(&mut Settings) + Send>),
+    /// The subtitles in the Google Fonts family of this name, downloaded first ("": in none).
+    GoogleFont(String),
     /// The video now selected in Subscriptions, remembered for its next load (#38).
     SubsPosition(String),
     /// Mark (`true`) or unmark videos as watched on this TV.
@@ -473,6 +477,8 @@ type Job = Box<dyn FnOnce(&Mutex<Option<yt_core::session::Session>>) -> Work + S
 
 /// Results workers post back to the main thread.
 enum Work {
+    /// The Google font named (first), as Google spells it; `None`: there is none.
+    GoogleFont(String, Result<Option<(String, plx_gfx::text::UserFace)>, String>),
     /// `restored`: the action wrote the app's files from a backup (or tried to).
     /// `undo`: a refused action's mark on screen to take back, with `account_epoch` when asked.
     Toast { msg: String, accounts_changed: bool, restored: bool, undo: Option<(u64, Undo)> },
@@ -1945,6 +1951,7 @@ impl AppRig {
             self.ai_reported = reported.to_vec();
             crate::ai_channels::set_reported(reported);
         }
+        crate::google_font::tick(&self.store.settings.subtitle_google_font, now_ms);
         if self.store.settings.hide_ai_channels {
             crate::ai_channels::tick(now_ms);
             let rev = Some(crate::ai_channels::rev());
@@ -2213,6 +2220,23 @@ impl AppRig {
                         self.store.suggestions = s;
                         out.push((addr, YtMsg::Suggestions));
                     }
+                }
+                Work::GoogleFont(typed, r) => {
+                    let msg = match r {
+                        Ok(Some((name, face))) => {
+                            crate::google_font::install(&name, face);
+                            self.store.settings.set_google_font(&name);
+                            self.save_settings();
+                            format!("{}: {name}", crate::i18n::tr("Subtitle font"))
+                        }
+                        Ok(None) => crate::i18n::tr("There is no Google Font called \u{201C}{}\u{201D}").replace("{}", &typed),
+                        Err(e) => {
+                            crate::log(&format!("google font: {e}"));
+                            crate::i18n::tr("Couldn't download the font").to_string()
+                        }
+                    };
+                    self.store.toast(msg, now_ms);
+                    out.push((addr, YtMsg::Acted));
                 }
                 Work::CopiedToTv(title, r) => {
                     let msg = match r {
@@ -4147,6 +4171,17 @@ impl Rig<YtHost> for AppRig {
                 let msg = if watched { "Marked as watched" } else { "Marked as unwatched" };
                 self.store.toast(msg, self.now_ms);
                 _out.invalidate(plx_machine::present::Provenance::Input);
+            }
+            YtFx::GoogleFont(name) if name.is_empty() => {
+                self.store.settings.set_google_font("");
+                self.save_settings();
+            }
+            YtFx::GoogleFont(name) => {
+                self.store.toast(crate::i18n::tr("Downloading\u{2026}"), self.now_ms);
+                self.spawn(from, "google font", move |_| {
+                    let r = crate::google_font::download(&name).map_err(|e| format!("{e:#}"));
+                    Work::GoogleFont(name, r)
+                });
             }
             YtFx::EditSettings(f) => {
                 let kept = self.store.settings.keep_play_next;
