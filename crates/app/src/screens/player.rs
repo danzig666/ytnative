@@ -1168,7 +1168,8 @@ impl Machine<YtHost> for PlayerScreen {
                 // The compact seek view lasts while seeking; another key (or the controls coming
                 // back) brings the whole controls back, as SmartTube's full mode.
                 let seek_key = matches!(key, Key::Left | Key::Right) || [WCODE_RW, WCODE_FF].contains(wcode);
-                if *edge != Edge::Up && (!seek_key || !self.hud) {
+                let unassigned = no_use(*key, *sym, *wcode, cx.views.store.settings.seek_number_keys);
+                if *edge != Edge::Up && (!seek_key || !self.hud) && !unassigned {
                     self.compact = false;
                 }
                 // A full dim (or a timed one) is lifted by any key, which does nothing else; a
@@ -1180,6 +1181,11 @@ impl Machine<YtHost> for PlayerScreen {
                         fx.invalidate(plx_machine::present::Provenance::Input);
                         return Handled::Yes;
                     }
+                }
+                // The TV's quick menu opens over the video, which plays on: its key brings up
+                // nothing here, nor does any other key without a use in the player (#96).
+                if unassigned {
+                    return Handled::Yes;
                 }
                 // Keys take over from the pointer: its last hover no longer highlights a button.
                 self.pointer = None;
@@ -1242,8 +1248,7 @@ impl Machine<YtHost> for PlayerScreen {
                 }
                 // OSD buttons selected with the keys: Left/Right between them, OK presses, Down again
                 // opens Options, Up / BACK leave the buttons.
-                let transport = [WCODE_PLAY, WCODE_PAUSE, WCODE_PLAYPAUSE, WCODE_RW, WCODE_FF, WCODE_CH_UP, WCODE_CH_DOWN].contains(wcode)
-                    || WCODE_STOP.contains(wcode);
+                let transport = is_transport(*wcode);
                 // The rows (the playlist, the suggestions): Left / Right through one, Up / Down
                 // between them, OK plays, Up from the first / BACK go back.
                 if let Some(s) = self.sugg_sel.filter(|_| !transport) {
@@ -2407,6 +2412,17 @@ fn clock_plate(text_w: f32) -> Rect {
     Rect::new(1824.0 - text_w - PAD, 34.0 + 24.0 - h / 2.0, text_w + 2.0 * PAD, h)
 }
 
+/// The play, seek, channel and stop keys.
+fn is_transport(wcode: u32) -> bool {
+    [WCODE_PLAY, WCODE_PAUSE, WCODE_PLAYPAUSE, WCODE_RW, WCODE_FF, WCODE_CH_UP, WCODE_CH_DOWN].contains(&wcode) || WCODE_STOP.contains(&wcode)
+}
+
+/// A key the player has no use for: the TV's own (quick menu, guide, ...), a colour button set to
+/// nothing, a number while the numbers do not seek (`digits`).
+fn no_use(key: Key, sym: u32, wcode: u32, digits: bool) -> bool {
+    key == Key::Other && !is_transport(wcode) && !(digits && digit_key(sym, wcode).is_some())
+}
+
 /// The remote's number keys: 0..9 (SDL symbols / LG key codes 48..57).
 fn digit_key(sym: u32, wcode: u32) -> Option<u64> {
     [sym, wcode].into_iter().find(|k| (48..=57).contains(k)).map(|k| (k - 48) as u64)
@@ -3275,7 +3291,17 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod seek_tests {
-    use super::{breath, chapter_plate, glint_at, PlayerScreen, Rect, GLINT_MS, GLINT_W};
+    use super::{breath, chapter_plate, glint_at, no_use, Key, PlayerScreen, Rect, GLINT_MS, GLINT_W, WCODE_CH_UP, WCODE_PLAY, WCODE_STOP};
+
+    #[test]
+    fn only_keys_with_a_use_in_the_player_act_there() {
+        assert!(no_use(Key::Other, 0, 0, true) && no_use(Key::Other, 0, 793, true), "the TV's own keys");
+        for w in [WCODE_PLAY, WCODE_CH_UP, WCODE_STOP[0]] {
+            assert!(!no_use(Key::Other, 0, w, false));
+        }
+        assert!(!no_use(Key::Other, '5' as u32, 0, true) && no_use(Key::Other, '5' as u32, 0, false), "numbers when they seek");
+        assert!([Key::Up, Key::Down, Key::Left, Key::Right, Key::Ok, Key::Back].into_iter().all(|k| !no_use(k, 0, 0, false)));
+    }
 
     #[test]
     fn the_seek_chapter_stays_within_the_bar_and_over_the_frame() {
