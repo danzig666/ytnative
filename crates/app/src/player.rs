@@ -133,6 +133,8 @@ pub struct Extras {
     pub cues: Vec<yt_core::captions::Cue>,
     pub caption_label: Option<String>,
     pub levels: Vec<yt_core::storyboard::Level>,
+    /// A live stream's preview pictures ([`Status::live_head`] places them).
+    pub live_board: Option<yt_core::storyboard::Live>,
     /// The video is in one of the account's YouTube playlists (signed in; None until known).
     pub in_playlist: Option<bool>,
 }
@@ -189,6 +191,8 @@ pub struct Status {
     /// A live stream (engine B): `position_ms` is stream time, `live_edge_ms` the newest media.
     pub live: bool,
     pub live_edge_ms: u64,
+    /// The live stream's newest segment.
+    pub live_head: Option<yt_core::storyboard::LiveHead>,
     pub title: String,
     pub author: String,
     pub position_ms: u64,
@@ -296,6 +300,31 @@ impl Status {
             Some((to, _)) if self.start_seek_pending() => to,
             _ => self.position_ms,
         }
+    }
+
+    /// How far a live stream's picture is behind live, when that is clearly behind it.
+    pub fn behind_live(&self) -> Option<u64> {
+        Some(self.live_edge_ms.saturating_sub(self.position_ms)).filter(|b| self.live && *b >= 20_000)
+    }
+
+    /// The part of a live stream the seek bar spans, up to live: all of it, or the last 12 hours
+    /// (what YouTube keeps). (start, end) of its time.
+    pub fn live_span(&self) -> (u64, u64) {
+        const KEPT_MS: u64 = 12 * 3600 * 1000;
+        (self.live_edge_ms.saturating_sub(KEPT_MS), self.live_edge_ms)
+    }
+
+    /// Where `at_ms` is on the seek bar (0 to 1).
+    pub fn bar_frac(&self, at_ms: u64) -> f32 {
+        let (from, to) = if self.live { self.live_span() } else { (0, self.duration_ms) };
+        if to <= from {
+            return 0.0;
+        }
+        // A live picture at the edge is a few segments behind it.
+        if self.live && self.behind_live().is_none() {
+            return 1.0;
+        }
+        (at_ms.saturating_sub(from) as f64 / (to - from) as f64).clamp(0.0, 1.0) as f32
     }
 
     /// The video is still on its way to [`shown_ms`](Self::shown_ms), a place past its start: it
@@ -1344,6 +1373,7 @@ pub(crate) fn load_extras(video_id: &str, session: &Mutex<Option<yt_core::sessio
             ex.watch = ex.watch.or_else(|| old.watch.clone());
             ex.votes = ex.votes.or_else(|| old.votes.clone());
             ex.in_playlist = ex.in_playlist.or(old.in_playlist);
+            ex.live_board = ex.live_board.or_else(|| old.live_board.clone());
             if ex.levels.is_empty() {
                 ex.levels = old.levels.clone();
             }
@@ -1361,6 +1391,7 @@ pub(crate) fn load_extras(video_id: &str, session: &Mutex<Option<yt_core::sessio
     };
     if let Some(spec) = spec {
         ex.levels = yt_core::storyboard::parse(&spec);
+        ex.live_board = yt_core::storyboard::parse_live(&spec);
     }
     if prefs.sponsorblock && !prefs.categories.is_empty() {
         match ext().segments(video_id, &prefs.categories) {
@@ -1572,6 +1603,22 @@ mod seek_hold_tests {
         assert!(super::lite_name("webOS TV Lite"));
         assert!(!super::lite_name("webOS TV"));
         assert!(!super::lite_name(""));
+    }
+
+    /// The seek bar of a live stream spans its last 12 hours at most, live at its right end (#86).
+    #[test]
+    fn the_seek_bar_of_a_live_stream() {
+        const H: u64 = 3_600_000;
+        let at = |position_ms, live_edge_ms| Status { live: true, position_ms, live_edge_ms, ..Default::default() };
+        let s = at(2 * H - 12_000, 2 * H);
+        assert_eq!((s.behind_live(), s.bar_frac(s.position_ms)), (None, 1.0));
+        let s = at(H, 2 * H);
+        assert_eq!((s.behind_live(), s.bar_frac(H)), (Some(H), 0.5));
+        let s = at(97 * H, 100 * H);
+        assert_eq!((s.live_span(), s.bar_frac(97 * H)), ((88 * H, 100 * H), 0.75));
+        let s = Status { duration_ms: 1000, ..Default::default() };
+        assert_eq!((s.behind_live(), s.bar_frac(250)), (None, 0.25));
+        assert_eq!(Status::default().bar_frac(5), 0.0);
     }
 
     #[test]

@@ -374,8 +374,8 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
                 sh.status.lock().unwrap().duration_ms = plan.duration_ms;
                 crate::log(&format!("feed: an ended live stream, played from its {} s of segments", plan.duration_ms / 1000));
             }
-            Some(Ok((_, head_ns))) => {
-                edge.bump(head_ns);
+            Some(Ok((head, head_ns))) => {
+                edge.bump(head, head_ns);
                 start_ns = crate::feed_rules::live_start(start_ns, head_ns, source::LIVE_DELAY_NS);
             }
             Some(Err(e)) => return fail(&sh, format!("live: {e:#}")),
@@ -385,6 +385,7 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
             let mut s = sh.status.lock().unwrap();
             s.live = true;
             s.live_edge_ms = (edge.now() / 1_000_000) as u64;
+            s.live_head = live_head_of(&edge, &plan.video_fmt);
             s.position_ms = (start_ns / 1_000_000) as u64;
             s.duration_ms = 0;
         }
@@ -401,6 +402,12 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
     if let Err(e) = r {
         fail(&sh, e);
     }
+}
+
+/// The head segment for the seek previews of a live stream.
+fn live_head_of(edge: &source::LiveEdge, video_fmt: &serde_json::Value) -> Option<yt_core::storyboard::LiveHead> {
+    let (seq, ns) = edge.head();
+    (ns > 0).then(|| yt_core::storyboard::LiveHead { seq, ms: (ns / 1_000_000) as u64, seg_ms: yt_core::streams::live_segment_ms(video_fmt) })
 }
 
 fn spawn_fetchers(plan: &Plan, video: &Arc<Lane>, audio: &Arc<Lane>, ctl: &Arc<SourceCtl>, edge: &Arc<source::LiveEdge>) {
@@ -823,6 +830,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
             st.details.speed_bps = ctl.speed();
             if live {
                 st.live_edge_ms = (edge.now() / 1_000_000) as u64;
+                st.live_head = live_head_of(edge, &plan.video_fmt);
             }
             let ms = (content.max(0) / 1_000_000) as u64;
             let before = st.position_ms;

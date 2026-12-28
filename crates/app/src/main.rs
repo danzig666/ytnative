@@ -1548,6 +1548,13 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
                 d.request(MachineId::Nav, NavOp::Push(YtArg::Info));
             }
         }
+        "back to live" if !rig.player.active() => rig.store.toast = Some(("No video is playing".into(), rig.now_ms + 2500)),
+        "back to live" if !rig.player_view.live => rig.store.toast = Some(("This is not a live stream".into(), rig.now_ms + 2500)),
+        "back to live" => {
+            // The seek is clamped to the live edge.
+            rig.player.seek_by(i64::MAX / 4);
+            rig.store.toast = Some(("LIVE".into(), rig.now_ms + 2500));
+        }
         "screen off" => rig.screen_off = true,
         // The keys go to the mini player's window, or back to the page (not under a menu or a
         // panel, whose keys they are).

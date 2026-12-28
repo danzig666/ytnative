@@ -208,17 +208,24 @@ pub struct SourceCtl {
 /// The newest published moment of a live stream (ns on its timeline), and when that was learnt:
 /// only segment answers tell it, and none come while a paused stream's lane is full.
 #[derive(Default)]
-pub struct LiveEdge(Mutex<(i64, Option<Instant>)>);
+pub struct LiveEdge(Mutex<(i64, Option<Instant>, u64)>);
 
 impl LiveEdge {
     /// Known longer than this: the stream has gone on since.
     const FRESH: Duration = Duration::from_secs(10);
 
-    pub fn bump(&self, ns: i64) {
+    /// The head segment is `seq`, at `ns`.
+    pub fn bump(&self, seq: u64, ns: i64) {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if ns >= g.0 {
-            *g = (ns, Some(Instant::now()));
+            *g = (ns, Some(Instant::now()), seq);
         }
+    }
+
+    /// The head segment as last told: its number and stream time.
+    pub fn head(&self) -> (u64, i64) {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (g.2, g.0)
     }
 
     /// Where it is now: as last told, or that much further when it was told a while ago.
@@ -723,15 +730,7 @@ pub fn run_sabr(
 /// segments back; less risks stalling on a segment that is not published yet).
 pub const LIVE_DELAY_NS: i64 = 12_000_000_000;
 
-/// The newest segment of a live format: (head sequence number, head stream time in ns).
-pub fn live_head(http: &reqwest::blocking::Client, url: &str, ua: &str) -> anyhow::Result<(u64, i64)> {
-    let r = http.get(url).header("user-agent", ua).header("range", "bytes=0-0").send()?;
-    let h = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
-    match (h("x-head-seqnum"), h("x-head-time-millis")) {
-        (Some(seq), Some(ms)) => Ok((seq as u64, ms * 1_000_000)),
-        _ => anyhow::bail!("no live head headers (HTTP {})", r.status()),
-    }
-}
+pub use yt_core::streams::live_head;
 
 /// Live fetcher for one direct-URL format: every `&sq=N` segment is a complete file (fMP4
 /// `ftyp moov emsg moof mdat`, or WebM for VP9/Opus) on one continuous stream timeline, so each
@@ -748,17 +747,12 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
     };
     let Some(url) = fmt["url"].as_str().map(str::to_string) else { return lane.fail("live format without url".into()) };
     let itag = fmt["itag"].as_i64().unwrap_or(0);
-    // A missing, zero or nonsensical target duration falls back to YouTube's usual 5 s (the
-    // sequence arithmetic below divides by it).
-    let seg_ns = match fmt["targetDurationSec"].as_f64() {
-        Some(s) if (0.1..=60.0).contains(&s) => (s * 1e9) as i64,
-        _ => 5_000_000_000,
-    };
+    let seg_ns = yt_core::streams::live_segment_ms(&fmt) as i64 * 1_000_000;
     let (mut head, mut head_ns) = match live_head(&http, &url, &ua) {
         Ok(h) => h,
         Err(e) => return lane.fail(format!("itag {itag}: {e:#}")),
     };
-    edge.bump(head_ns);
+    edge.bump(head, head_ns);
     let mut head_at = Instant::now();
     // Sequence whose span covers stream time `t` (the head segment ends at `head_ns`).
     let seq_for = |t: i64, head: u64, head_ns: i64| -> u64 {
@@ -786,7 +780,7 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
                 match live_head(&http, &url, &ua) {
                     Ok((h, ns)) => {
                         (head, head_ns) = (head.max(h), head_ns.max(ns));
-                        edge.bump(head_ns);
+                        edge.bump(head, head_ns);
                         head_at = Instant::now();
                     }
                     Err(e) => crate::log(&format!("feed: live itag {itag}: head: {e:#}")),
@@ -823,7 +817,7 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             }
             head = head.max(s as u64);
             head_ns = head_ns.max(ms * 1_000_000);
-            edge.bump(head_ns);
+            edge.bump(head, head_ns);
             head_at = Instant::now();
         }
         let status = resp.status();

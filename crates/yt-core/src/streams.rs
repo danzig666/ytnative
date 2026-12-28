@@ -519,10 +519,26 @@ fn build(client: Client, video_id: &str, pr: Value) -> Resolved {
         expires_secs: sd["expiresInSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
         captions,
         translations,
-        storyboard_spec: pr["storyboards"]["playerStoryboardSpecRenderer"]["spec"].as_str().map(str::to_string),
+        storyboard_spec: ["playerStoryboardSpecRenderer", "playerLiveStoryboardSpecRenderer"].iter().find_map(|k| pr["storyboards"][k]["spec"].as_str()).map(str::to_string),
         raw: pr,
         age_restricted: Some(false),
     }
+}
+
+/// The newest segment of a live format: (head sequence number, head stream time in ns).
+pub fn live_head(http: &reqwest::blocking::Client, url: &str, ua: &str) -> Result<(u64, i64)> {
+    let r = http.get(url).header("user-agent", ua).header("range", "bytes=0-0").send()?;
+    let h = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+    match (h("x-head-seqnum"), h("x-head-time-millis")) {
+        (Some(seq), Some(ms)) => Ok((seq as u64, ms * 1_000_000)),
+        _ => bail!("no live head headers (HTTP {})", r.status()),
+    }
+}
+
+/// How long a live format's segments are (ms). A missing, zero or nonsensical target duration
+/// falls back to YouTube's usual 5 s (sequence arithmetic divides by it).
+pub fn live_segment_ms(fmt: &Value) -> u64 {
+    fmt["targetDurationSec"].as_f64().filter(|s| (0.1..=60.0).contains(s)).map_or(5000, |s| (s * 1000.0) as u64)
 }
 
 impl Resolved {

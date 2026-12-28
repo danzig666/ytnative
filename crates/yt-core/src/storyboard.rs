@@ -99,6 +99,51 @@ pub fn parse(spec: &str) -> Vec<Level> {
     out
 }
 
+/// The newest segment of a live stream: its number, where it starts on the stream's timeline, and
+/// how long a segment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveHead {
+    pub seq: u64,
+    pub ms: u64,
+    pub seg_ms: u64,
+}
+
+/// A live stream's preview pictures (`storyboards.playerLiveStoryboardSpecRenderer.spec`,
+/// `url#w#h#cols#rows`): one frame per segment, the first of it; sheet `$M` holds the segments
+/// from `$M` times the sheet's frames on (measured on running streams, 2026-12-28). A sheet
+/// appears once it is full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    level: Level,
+}
+
+pub fn parse_live(spec: &str) -> Option<Live> {
+    let f: Vec<&str> = spec.split('#').collect();
+    let [url, w, h, cols, rows] = f[..] else { return None };
+    let num = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=4096).contains(n));
+    let (width, height, cols, rows) = (num(w)?, num(h)?, num(cols)?, num(rows)?);
+    let template = url.replace('\\', "");
+    template.contains("$M").then_some(Live { level: Level { index: 0, width, height, count: 0, cols, rows, interval_ms: 0, template } })
+}
+
+impl Live {
+    /// The frame at `pos_ms` of the stream's timeline; `None` past the newest full sheet.
+    pub fn frame_at(&self, pos_ms: u64, head: LiveHead) -> Option<Frame> {
+        /// A sheet is on the server a little after its last segment.
+        const MARGIN: u64 = 2;
+        let back = head.ms.saturating_sub(pos_ms).div_ceil(head.seg_ms.max(1));
+        let seq = head.seq.saturating_sub(back);
+        let l = &self.level;
+        let per = l.per_sheet() as u64;
+        let (sheet, cell) = (seq / per, (seq % per) as u32);
+        if (sheet + 1) * per + MARGIN > head.seq {
+            return None;
+        }
+        let sheet = u32::try_from(sheet).ok()?;
+        Some(Frame { sheet_url: l.sheet_url(sheet), sheet, x: cell % l.cols * l.width, y: cell / l.cols * l.height, w: l.width, h: l.height })
+    }
+}
+
 /// The level to use for previews drawn `target_width` px wide: the smallest at least that wide,
 pub fn best_level(levels: &[Level], target_width: u32) -> Option<&Level> {
     levels
@@ -155,6 +200,25 @@ mod tests {
         // Level 0: 100 frames over 200 s -> 2 s each; 199 s -> frame 99 -> (9, 9).
         let f = frame_at(&ls[0], 199_000, 200_000);
         assert_eq!((f.sheet, f.x, f.y), (0, 9 * 48, 9 * 27));
+    }
+
+    #[test]
+    fn a_live_streams_frames() {
+        let spec = "https://i.ytimg.com/sb/x/storyboard_live_90_3x3_b1/M$M.jpg?rs=abc#159#90#3#3";
+        assert!(parse(spec).is_empty());
+        assert_eq!(parse_live("https://x/$L/$N.jpg|48#27#100#10#10#0#default#s"), None);
+        let live = parse_live(spec).unwrap();
+        let head = LiveHead { seq: 5792, ms: 28_957_266, seg_ms: 5000 };
+        // Segment 5292 starts 500 segments before the head.
+        let f = live.frame_at(26_457_266, head).unwrap();
+        assert_eq!(f.sheet_url, "https://i.ytimg.com/sb/x/storyboard_live_90_3x3_b1/M588.jpg?rs=abc");
+        assert_eq!((f.sheet, f.x, f.y, f.w, f.h), (588, 0, 0, 159, 90));
+        assert_eq!(live.frame_at(26_462_265, head).unwrap(), f, "until the next segment");
+        let next = live.frame_at(26_462_266, head).unwrap();
+        assert_eq!((next.sheet, next.x, next.y), (588, 159, 0));
+        // The newest sheets are not full yet; the start of the stream has its own.
+        assert_eq!(live.frame_at(28_957_266, head), None);
+        assert_eq!(live.frame_at(0, head).unwrap().sheet, 0);
     }
 
     #[test]

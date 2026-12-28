@@ -118,7 +118,7 @@ Everything SmartTube users expect, rebuilt for webOS:
 - The subscribe button of a subscribed channel sets its notification bell (All videos,
   Personalized, None) or unsubscribes, as on YouTube.
 - Chapter selector (a list of the video's chapters, OK jumps there), chapters on the seek bar,
-  storyboard previews while seeking, resume where you left off, keep up with live streams,
+  storyboard previews while seeking (live streams too), resume where you left off, keep up with live streams,
   autoplay / repeat, playback speed (per channel if you like).
 - **Audio only**: sound alone over a black screen, no video downloaded.
 - **Same volume for every video**: loud videos are turned down, as YouTube's own players do.

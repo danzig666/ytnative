@@ -1139,10 +1139,11 @@ impl Machine<YtHost> for PlayerScreen {
                     if self.hud {
                         self.show_hud(cx, fx);
                     }
-                } else if self.hud && on_bar && st.duration_ms > 0 && !st.live {
-                    let to = ((x - bar.x) / bar.w).clamp(0.0, 1.0) as f64 * st.duration_ms as f64;
+                } else if self.hud && on_bar && (st.duration_ms > 0 || st.live_edge_ms > 0) {
+                    let (from, end) = if st.live { st.live_span() } else { (0, st.duration_ms) };
+                    let to = from + (((x - bar.x) / bar.w).clamp(0.0, 1.0) as f64 * (end - from) as f64) as u64;
                     self.drop_seek_target();
-                    fx.push(Fx::App(YtFx::SeekTo(to as u64)));
+                    fx.push(Fx::App(YtFx::SeekTo(to)));
                     self.preview_until = cx.views.now_ms + 1500;
                     self.show_hud(cx, fx);
                 } else if !self.hud {
@@ -1822,7 +1823,7 @@ impl Screen<YtHost> for PlayerScreen {
         let bar_focus = self.osd_sel.is_none();
         let bh = if bar_focus { 12.0 } else { 8.0 };
         let bar = Rect::new(96.0, BAR_Y + 4.0 - bh / 2.0, 1728.0, bh);
-        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.shown_ms()) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let frac = st.bar_frac(self.seek_target.unwrap_or(st.shown_ms()));
         {
             let mut cuts: Vec<f32> = vec![0.0];
             if st.duration_ms > 0 {
@@ -1849,10 +1850,10 @@ impl Screen<YtHost> for PlayerScreen {
                     ui::fill(p, Rect::new(x0, bar.y, (x1 - x0).max(3.0), bar.h), 2.0, col);
                 }
             }
-            // Storyboard preview above the playhead while seeking (drawn last, over the controls).
-            if cx.views.now_ms < self.preview_until {
-                preview = Some((bar, frac));
-            }
+        }
+        // Storyboard preview above the playhead while seeking (drawn last, over the controls).
+        if (st.duration_ms > 0 || st.live) && cx.views.now_ms < self.preview_until {
+            preview = Some((bar, frac));
         }
         // The knob: 24 px with the focus, otherwise a dot as tall as the bar, as SmartTube draws it.
         let kr = if bar_focus { 12.0 } else { bh / 2.0 };
@@ -1889,11 +1890,10 @@ impl Screen<YtHost> for PlayerScreen {
         }
         // Right of the lower row: remaining time, position / duration (or live).
         if st.live {
-            let behind = st.live_edge_ms.saturating_sub(st.position_ms);
-            if behind < 20_000 {
-                ui::text_raw(p, &format!("\u{25CF} {}", crate::i18n::tr("LIVE")), 1824.0, ROW_B_Y + 16.0, 30, ui::accent(), ui::ALIGN_RIGHT, true);
-            } else {
+            if let Some(behind) = st.behind_live() {
                 ui::text_tabular(p, f.measure, &crate::i18n::tr("{} behind live").replace("{}", &ui::fmt_time(behind)), 1824.0, ROW_B_Y + 16.0, 28, ui::WHITE, ui::ALIGN_RIGHT, false);
+            } else {
+                ui::text_raw(p, &format!("\u{25CF} {}", crate::i18n::tr("LIVE")), 1824.0, ROW_B_Y + 16.0, 30, ui::accent(), ui::ALIGN_RIGHT, true);
             }
         } else {
             if let Some(t) = ending_text(st, s) {
@@ -2049,18 +2049,27 @@ pub(crate) fn subscribed_now(cx: &Cx<'_, YtHost>) -> bool {
     pressed.or_else(|| w.and_then(|w| w.subscribed)).unwrap_or(false)
 }
 
+/// A time behind live ("\u{2212}1:10:25").
+fn minus_time(ms: u64) -> String {
+    format!("\u{2212}{}", ui::fmt_time(ms))
+}
+
 /// The storyboard frame at `at_ms` (the playhead, or the seek waiting for OK), above the seek
 /// bar (while seeking). Returns its top edge, `None` for a video without a storyboard.
 fn storyboard_preview(p: plx_ui::Painter, st: &crate::host::PlayerView, at_ms: u64, bar: Rect, frac: f32) -> Option<f32> {
     let ex = &st.extras;
-    let level = yt_core::storyboard::best_level(&ex.levels, 320)?;
-    let fr = yt_core::storyboard::frame_at(level, at_ms, st.duration_ms);
+    let fr = if st.live {
+        ex.live_board.as_ref()?.frame_at(at_ms, st.live_head?)?
+    } else {
+        yt_core::storyboard::frame_at(yt_core::storyboard::best_level(&ex.levels, 320)?, at_ms, st.duration_ms)
+    };
     let (tex, tw, th) = plx_ui::tex::resolve_wh_on(1, &fr.sheet_url, 0, 0, false);
     // The frame's own shape (a vertical video's is tall), within 384x216.
     let k = (384.0 / fr.w.max(1) as f32).min(216.0 / fr.h.max(1) as f32);
     let (pw, ph) = (fr.w as f32 * k, fr.h as f32 * k);
     let px = (bar.x + bar.w * frac - pw / 2.0).clamp(bar.x, bar.x + bar.w - pw);
-    let r = Rect::new(px, bar.y - ph - 40.0, pw, ph);
+    // Clear of the YouTube style's time and LIVE label, where a live stream mostly is.
+    let r = Rect::new(px, bar.y - ph - if st.live { 58.0 } else { 40.0 }, pw, ph);
     ui::fill(p, Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 10.0, ui::WHITE);
     if tex != 0 && tw > 0.0 && th > 0.0 {
         // plx's uv is [u, v, width, height] (`Rect::cover_uv`), in the sheet's pixels.
@@ -2069,7 +2078,8 @@ fn storyboard_preview(p: plx_ui::Painter, st: &crate::host::PlayerView, at_ms: u
     } else {
         ui::fill(p, r, 8.0, [0.1, 0.1, 0.12, 1.0]);
     }
-    ui::text(p, &ui::fmt_time(at_ms), r.x + r.w / 2.0, r.y + r.h - 44.0, 28, ui::WHITE, ui::ALIGN_CENTER, true);
+    let time = if st.live { minus_time(st.live_edge_ms.saturating_sub(at_ms)) } else { ui::fmt_time(at_ms) };
+    ui::text(p, &time, r.x + r.w / 2.0, r.y + r.h - 44.0, 28, ui::WHITE, ui::ALIGN_CENTER, true);
     Some(r.y - 4.0)
 }
 
@@ -2189,9 +2199,12 @@ impl PlayerScreen {
         let left = ui::fmt_time(shown_ms);
         let chapter = w.and_then(|w| yt_core::watch::chapter_at(&w.chapters, shown_ms).map(|i| format!(" \u{2022} {}", w.chapters[i].title)));
         if st.live {
-            let behind = st.live_edge_ms.saturating_sub(st.position_ms);
+            let behind = st.behind_live();
             let r = Rect::new(1824.0 - 92.0, time_y - 2.0, 92.0, 36.0);
-            ui::fill(p, r, 6.0, if behind < 20_000 { [0.8, 0.0, 0.0, 1.0] } else { YT_REST });
+            ui::fill(p, r, 6.0, if behind.is_none() { [0.8, 0.0, 0.0, 1.0] } else { YT_REST });
+            if let Some(b) = behind {
+                ui::text_tabular(p, m, &minus_time(b), r.x - 18.0, time_y, 26, ui::WHITE, ui::ALIGN_RIGHT, false);
+            }
             ui::text(p, "LIVE", r.x + r.w / 2.0, r.y + 5.0, 22, ui::WHITE, ui::ALIGN_CENTER, true);
         } else {
             // The time and chapter end short of the length at the right.
@@ -2208,7 +2221,7 @@ impl PlayerScreen {
         let bh = if bar_focus { 8.0 } else { 5.0 };
         let bar = Rect::new(96.0, 836.0 + dy - bh / 2.0, 1728.0, bh);
         self.yt_bar = bar;
-        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.shown_ms()) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let frac = st.bar_frac(self.seek_target.unwrap_or(st.shown_ms()));
         let mut cuts: Vec<f32> = vec![0.0];
         if st.duration_ms > 0 {
             if let Some(w) = w {
@@ -2235,9 +2248,9 @@ impl PlayerScreen {
                     ui::fill(p, Rect::new(x0, bar.y, (x1 - x0).max(3.0), bar.h), 2.0, col);
                 }
             }
-            if cx.views.now_ms < self.preview_until {
-                preview = Some((bar, frac));
-            }
+        }
+        if (st.duration_ms > 0 || st.live) && cx.views.now_ms < self.preview_until {
+            preview = Some((bar, frac));
         }
         if bar_focus {
             ui::fill(p, Rect::new(px - 12.0, bar.y + bar.h / 2.0 - 12.0, 24.0, 24.0), 12.0, ui::WHITE);

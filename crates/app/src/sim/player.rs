@@ -49,6 +49,11 @@ impl Player {
             let r = crate::host::with_session(&session, |s| s.resolve(&video_id));
             match r {
                 Ok(resolved) => {
+                    // A live stream: its real edge, moved on by the fake clock.
+                    let head = resolved.adaptive.iter().find(|f| resolved.is_live && f["url"].is_string()).and_then(|f| {
+                        let (seq, ns) = yt_core::streams::live_head(&reqwest::blocking::Client::new(), f["url"].as_str()?, "").ok()?;
+                        Some(yt_core::storyboard::LiveHead { seq, ms: (ns / 1_000_000) as u64, seg_ms: yt_core::streams::live_segment_ms(f) })
+                    });
                     {
                         // The generation is checked under the status lock: `start`/`stop` write
                         // the status under it too, so a newer session cannot slip in between the
@@ -74,6 +79,11 @@ impl Player {
                         let mpd = resolved.mpd(mpd_prefs.clone()).unwrap_or_default();
                         s.details.formats = Arc::new(crate::video_details::Formats::from_mpd(crate::video_details::Engine::Simulator, &mpd));
                         s.position_ms = start_ms.filter(|ms| *ms > 2000).unwrap_or(0);
+                        if let Some(h) = head {
+                            (s.live, s.live_edge_ms, s.live_head) = (true, h.ms, head);
+                            s.duration_ms = 0;
+                            s.position_ms = h.ms.saturating_sub(12_000);
+                        }
                         s.phase = Phase::Playing;
                     }
                     crate::log(&format!("sim player: {video_id} resolved; fake clock running (no video)"));
@@ -155,7 +165,8 @@ impl Player {
         if !matches!(s.phase, Phase::Playing | Phase::Paused | Phase::Ended) {
             return;
         }
-        s.position_ms = (s.position_ms as i64 + delta_ms).clamp(0, (s.duration_ms as i64 - 1000).max(0)) as u64;
+        let end = if s.live { s.live_edge_ms as i64 - 12_000 } else { s.duration_ms as i64 - 1000 };
+        s.position_ms = (s.position_ms as i64 + delta_ms).clamp(0, end.max(0)) as u64;
         if s.phase == Phase::Ended {
             s.phase = Phase::Playing;
         }
@@ -178,6 +189,9 @@ fn clock(status: &Mutex<Status>, generation: &AtomicU64, gen: u64) {
             continue;
         }
         s.position_ms += (TICK_MS as f32 * s.rate.max(0.0)) as u64;
+        if s.live {
+            s.live_edge_ms += TICK_MS;
+        }
         if s.duration_ms > 0 && s.position_ms >= s.duration_ms {
             s.position_ms = s.duration_ms;
             s.phase = Phase::Ended;
