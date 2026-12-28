@@ -215,6 +215,15 @@ impl FeedKey {
         matches!(self, FeedKey::Local(id) if id == QUEUE_ID)
     }
 
+    /// The YouTube playlist whose page this is ("VL" taken off), also when the Library opened it.
+    pub fn playlist_id(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let FeedKey::Browse { id, params } = self else { return None };
+        if id == yt_core::session::feeds::LIBRARY {
+            return yt_core::channel_videos::playlist_in_params(params.as_deref()?).map(Into::into);
+        }
+        id.strip_prefix("VL").map(Into::into)
+    }
+
     /// The page a browse id opens: a playlist on this TV, or YouTube's page.
     pub fn browse(id: &str, params: Option<String>) -> FeedKey {
         if yt_core::local_playlists::is_local_id(id) {
@@ -745,14 +754,16 @@ impl Store {
 
     /// The YouTube playlist whose page card `elem` is on ("VL" taken off), and whether it is the
     /// user's own: YouTube gives the page's first cards a "Remove from" item then, the later ones not.
-    pub fn playlist_of_card(&self, elem: u32) -> Option<(&str, bool)> {
+    pub fn playlist_of_card(&self, elem: u32) -> Option<(std::borrow::Cow<'_, str>, bool)> {
         use yt_core::actions::MenuKind;
         self.feeds.iter().find_map(|(k, f)| {
-            let FeedKey::Browse { id, .. } = k else { return None };
-            let pl = id.strip_prefix("VL")?;
-            f.cards.iter().any(|c| c.elem == elem).then(|| {
+            if !f.cards.iter().any(|c| c.elem == elem) {
+                return None;
+            }
+            k.playlist_id().map(|pl| {
                 let own = |m: &yt_core::actions::MenuAction| matches!(m.kind, MenuKind::RemoveFromPlaylist | MenuKind::RemoveFromWatchLater);
-                (pl, pl == yt_core::actions::WATCH_LATER || f.cards.iter().any(|c| c.item.menu.iter().any(own)))
+                let mine = pl == yt_core::actions::WATCH_LATER || f.cards.iter().any(|c| c.item.menu.iter().any(own));
+                (pl, mine)
             })
         })
     }
@@ -804,8 +815,7 @@ impl Store {
     /// Takes a video's cards out of the pages of the playlist it was removed from (#93).
     pub fn remove_playlist_cards(&mut self, playlist_id: &str, video_id: &str) {
         for (k, f) in self.feeds.iter_mut() {
-            let FeedKey::Browse { id, .. } = k else { continue };
-            if id.strip_prefix("VL").unwrap_or(id) != playlist_id {
+            if k.playlist_id().is_none_or(|id| id != playlist_id) {
                 continue;
             }
             while let Some(i) = f.cards.iter().position(|c| c.video_id() == Some(video_id)) {
@@ -1155,7 +1165,7 @@ impl<'a> Filter<'a> {
                 FeedKey::Search { .. } => s.hide_shorts_search,
                 _ => channel && s.hide_shorts_channels,
             });
-        let watch_later = matches!(k, FeedKey::Browse { id, .. } if id == "VLWL" || id == "WL");
+        let watch_later = k.playlist_id().is_some_and(|id| id == yt_core::actions::WATCH_LATER);
         let notifications = *k == FeedKey::Section(Section::Notifications);
         Filter {
             s,
@@ -1367,6 +1377,27 @@ mod tests {
         assert_eq!(shown(&home).len(), 5);
     }
 
+    /// The Library opens its playlists as tabs of its own page, with the playlist in the params (#93).
+    #[test]
+    fn a_playlist_opened_from_the_library_is_that_playlist() {
+        let lib = |p: &str| FeedKey::browse("FEmy_youtube", Some(p.into()));
+        let (wl, mine, history) = (lib("cAc%3D"), lib("cASyBBhGTGV4YW1wbGUwcGxheWxpc3QxaWQyMzQ%3D"), lib("cAg%3D"));
+        assert_eq!(wl.playlist_id().as_deref(), Some("WL"));
+        assert_eq!(mine.playlist_id().as_deref(), Some("FLexample0playlist1id234"));
+        assert_eq!(lib("cASyBAJMTA%3D%3D").playlist_id().as_deref(), Some("LL"));
+        assert_eq!(history.playlist_id(), None);
+        assert_eq!(FeedKey::browse("FEmy_youtube", None).playlist_id(), None);
+        let mut st = Store::new(Settings::default());
+        for k in [&wl, &mine, &history] {
+            st.apply(k, home_page(), false);
+        }
+        assert_eq!(st.playlist_of_card(st.cards(&wl)[0].elem), Some(("WL".into(), true)));
+        st.remove_playlist_cards("WL", "b");
+        assert_eq!([&wl, &mine, &history].map(|k| st.cards(k).len()), [4, 5, 5]);
+        st.remove_playlist_cards("FLexample0playlist1id234", "b");
+        assert_eq!([&wl, &mine, &history].map(|k| st.cards(k).len()), [4, 4, 5]);
+    }
+
     #[test]
     fn a_card_knows_the_playlist_page_it_is_on() {
         use yt_core::actions::{MenuAction, MenuCommand, MenuKind};
@@ -1380,9 +1411,9 @@ mod tests {
         p.shelves[0].items[0].menu = vec![MenuAction { kind: MenuKind::RemoveFromPlaylist, label: "Remove from Mine".into(), command: MenuCommand::None }];
         st.apply(&mine, p, false);
         let last = |k: &FeedKey| st.playlist_of_card(st.cards(k).last().unwrap().elem);
-        assert_eq!(last(&wl), Some(("WL", true)));
-        assert_eq!(last(&mine), Some(("PL1", true)));
-        assert_eq!(last(&other), Some(("PL2", false)));
+        assert_eq!(last(&wl), Some(("WL".into(), true)));
+        assert_eq!(last(&mine), Some(("PL1".into(), true)));
+        assert_eq!(last(&other), Some(("PL2".into(), false)));
         assert_eq!(last(&home), None);
     }
 

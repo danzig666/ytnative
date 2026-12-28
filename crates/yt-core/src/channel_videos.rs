@@ -105,6 +105,16 @@ pub fn channel_in_params(params: &str) -> Option<String> {
     String::from_utf8(id.to_vec()).ok()
 }
 
+/// The playlist a Library card opens: it browses `FEmy_youtube` with a tab's `params`, a protobuf
+/// whose field 14 is the tab's kind (7: Watch later) and field 70 the playlist's id.
+pub fn playlist_in_params(params: &str) -> Option<String> {
+    match crate::comment_threads::decode_b64(params)?.as_slice() {
+        [0x70, 7, ..] => Some(crate::actions::WATCH_LATER.to_string()),
+        [0x70, _, 0xb2, 0x04, len, id @ ..] => String::from_utf8(id.get(..*len as usize)?.to_vec()).ok().filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
 /// The web client's browse call; the lists are public, so no account goes with it.
 fn browse(api: &Api<'_>, body: Value) -> Result<Value> {
     api.call(Client::Web, "browse", body, None)
