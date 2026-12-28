@@ -527,6 +527,24 @@ pub fn menu_open() -> bool {
 /// scroll it (elsewhere on that screen they step the chapter list).
 pub static INFO_DESC_HOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How many presses of Up / Down a page of the list with the focus is (CH+ / CH-, and how fast a
+/// held key may get), told by the list as it is laid out.
+static PAGE_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+pub fn set_page_steps(n: usize) {
+    PAGE_STEPS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn page_steps() -> usize {
+    PAGE_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The keys go to a list of rows that can be long: a menu, the chapters, the comments, the
+/// settings, the accounts, a video's description. `surface`: an overlay is over the page.
+pub fn long_list(screen: Option<&str>, surface: bool) -> bool {
+    menu_open() || comments_open() || (!surface && matches!(screen, Some("settings") | Some("accounts") | Some("info")))
+}
+
 pub fn wheel_scrolls_page(screen: Option<&str>) -> bool {
     if menu_open() {
         return false;
@@ -1213,7 +1231,11 @@ impl VList {
         }
     }
     pub fn focused(&self, cx: &Cx<'_, YtHost>, len: usize) -> Option<usize> {
-        cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.index(k.elem, len))
+        let i = cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.index(k.elem, len));
+        if i.is_some() {
+            set_page_steps(self.rows_visible().saturating_sub(1));
+        }
+        i
     }
     /// Registers the visible rows with the pointer hit map (Magic Remote hover / click).
     pub fn stops(&self, f: &mut plx_ui::screen::DrawFrame<'_, '_, YtHost>, len: usize) {

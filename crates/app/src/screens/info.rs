@@ -322,6 +322,7 @@ impl Screen<YtHost> for InfoScreen {
             ui::fill(p, Rect::new(track.x, y, track.w, h), 3.0, if desc_focused { ui::WHITE } else { [1.0, 1.0, 1.0, 0.45] });
         }
         if desc_focused {
+            ui::set_page_steps((vis as f32 / KEY_LINES) as usize);
             // Selected (Up / Down scroll it): an accent bar along its left side.
             ui::fill(p, Rect::new(DESC_RECT.x, DESC_TOP, 4.0, total.clamp(1, vis) as f32 * LINE_H), 2.0, ui::accent());
         }

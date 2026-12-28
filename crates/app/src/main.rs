@@ -397,6 +397,7 @@ fn main() {
         // sound goes on) until the next key (#32).
         let mut screen_off = false;
         let mut kb_since = 0u32;
+        let mut fast_scroll = input::FastScroll::default();
         let mut foreground = true;
         // A key or a return to the foreground since the TV took the decoder back.
         let mut viewer_back = false;
@@ -1072,6 +1073,7 @@ fn main() {
                     plx_machine::present::wake_from_worker();
                 }
             }
+            let mut inputs = fast_scroll.apply(inputs, ui::long_list(d.top_screen().map(|s| s.name()), !d.surfaces_up().is_empty()), ui::page_steps());
             let had_input = !inputs.is_empty();
             if had_input {
                 input_echo = 3;

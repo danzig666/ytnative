@@ -136,6 +136,8 @@ Everything SmartTube users expect, rebuilt for webOS:
   the suggestions. "Pause / close after each video" waits until the queue is done.
 - Sleep timer: a countdown set in the player's options that runs across the next videos, warns a
   minute before and pauses playback.
+- Long lists (settings, menus, chapters, comments, descriptions) speed up while Up or Down is
+  held, and CH+ / CH- go a page.
 - CH+ / CH- and fast-forward / rewind can be set to video, seek, speed or chapter; optional seek
   confirmation with OK; the chapter's name when a new one starts; audio delay for lip-sync.
 - OSD, comments and subtitles are dimmed automatically over HDR video.

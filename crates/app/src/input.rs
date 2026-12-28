@@ -123,9 +123,93 @@ pub fn key_input(sym: u32, wcode: u32, state: u32, now: Tick) -> InputEvent<u32>
     InputEvent { at: now, source: Source::Sdl, kind: InputKind::Key { key, sym, wcode, edge, at_edge: false } }
 }
 
+/// Long lists (#97): Up / Down held speed up, and CH+ / CH- go a page.
+#[derive(Default)]
+pub struct FastScroll {
+    /// The arrow held down, and since when (ms).
+    held: Option<(Key, u32)>,
+}
+
+impl FastScroll {
+    /// Steps for one repeat of an arrow held for `ms`, in a list whose page is `page` steps: up to
+    /// eight, and never more than half a page, so the rows can still be followed.
+    fn steps(ms: u32, page: usize) -> usize {
+        let n = match ms {
+            0..1000 => 1,
+            1000..2000 => 2,
+            2000..3000 => 4,
+            _ => 8,
+        };
+        n.min(page.div_ceil(2)).max(1)
+    }
+
+    /// One pass's input for the page: in a long list (`list`) a held arrow's repeats are
+    /// multiplied, and CH+ / CH- become a page (`page` steps) of Up / Down.
+    pub fn apply(&mut self, inputs: Vec<InputEvent<u32>>, list: bool, page: usize) -> Vec<InputEvent<u32>> {
+        use plx_ui::consts::{WCODE_CH_DOWN_KEY, WCODE_CH_UP_KEY};
+        let mut out = Vec::with_capacity(inputs.len());
+        for e in inputs {
+            let InputKind::Key { key, wcode, edge, .. } = e.kind else {
+                out.push(e);
+                continue;
+            };
+            let mut times = 1;
+            match (key, edge) {
+                (Key::Up | Key::Down, Edge::Repeat) => match self.held {
+                    Some((k, since)) if k == key => times = if list { Self::steps(e.at.ms.wrapping_sub(since), page) } else { 1 },
+                    _ => self.held = Some((key, e.at.ms)),
+                },
+                (Key::Up | Key::Down, Edge::Down) => self.held = Some((key, e.at.ms)),
+                (Key::Up | Key::Down, Edge::Up) => self.held = None,
+                (Key::Other, _) if list && (wcode == WCODE_CH_UP_KEY || wcode == WCODE_CH_DOWN_KEY) => {
+                    if edge != Edge::Up {
+                        for _ in 0..page {
+                            out.extend(wheel(if wcode == WCODE_CH_UP_KEY { 1 } else { -1 }, e.at));
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            out.extend(std::iter::repeat_n(e, times));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count(v: &[InputEvent<u32>], k: Key) -> usize {
+        v.iter().filter(|e| matches!(e.kind, InputKind::Key { key, edge, .. } if key == k && edge != Edge::Up)).count()
+    }
+
+    #[test]
+    fn a_held_arrow_speeds_up_in_a_long_list() {
+        const DOWN: u32 = plx_ui::consts::SDLK_DOWN;
+        let at = |ms| Tick { ms, dt_us: 16_000 };
+        let mut f = FastScroll::default();
+        let mut press = |state, ms, list, page| count(&f.apply(vec![key_input(DOWN, 0, state, at(ms))], list, page), Key::Down);
+        assert_eq!(press(1, 100, true, 16), 1);
+        assert_eq!([600, 1200, 2200, 3200].map(|ms| press(0x101, ms, true, 16)), [1, 2, 4, 8]);
+        assert_eq!(press(0x101, 3300, true, 3), 2, "at most half a page");
+        assert_eq!(press(0x101, 3400, false, 16), 1, "not elsewhere");
+        press(0, 3500, true, 16);
+        assert_eq!(press(1, 9000, true, 16), 1);
+        assert_eq!(press(0x101, 9600, true, 16), 1, "a new press starts slowly again");
+    }
+
+    #[test]
+    fn the_channel_buttons_go_a_page_in_a_long_list() {
+        let at = Tick { ms: 5, dt_us: 16_000 };
+        let mut f = FastScroll::default();
+        let mut press = |code, state, list| f.apply(vec![key_input(0, code, state, at)], list, 12);
+        assert_eq!(count(&press(301, 1, true), Key::Down), 12);
+        assert_eq!(count(&press(480, 1, true), Key::Up), 12);
+        assert!(press(301, 0, true).is_empty());
+        assert!(matches!(press(301, 1, false)[..], [InputEvent { kind: InputKind::Key { key: Key::Other, wcode: 301, .. }, .. }]), "the page's own elsewhere");
+    }
 
     /// Both pairs of codes for CH+ / CH- arrive as the one the pages know (#90).
     #[test]
