@@ -52,11 +52,13 @@ pub fn remove_tree(path: &Path) {
 }
 
 fn restore_access(path: &Path) {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::symlink_metadata(path) else { return };
     if !meta.is_dir() {
         return;
     }
+    #[cfg(unix)]
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {

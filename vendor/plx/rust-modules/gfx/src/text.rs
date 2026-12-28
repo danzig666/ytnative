@@ -1358,11 +1358,17 @@ fn split_runs_with(s: &str, covers: impl Fn(Link, u32) -> bool) -> Option<Runs> 
         let prev = runs.at.get(..runs.n).and_then(|r| r.last()).map(|r| r.0);
         let link = match prev {
             Some(p) if matches!(cp, 0x200C | 0x200D) && p != Link::Base && covers(p, cp) => p,
+            // An accent on a base letter never comes from another face: the television's fallback
+            // has many of them as characters of full width, drawn BESIDE the letter, and a line
+            // with one on every letter would use up the run slots. Without a glyph of its own it
+            // is left out (see `run_text_live`).
+            Some(Link::Base) if is_diacritic(cp) => Link::Base,
             // A fancy-text letter is drawn as its plain one, by the base face (see `run_text`).
             _ if fold_math(cp).is_some() => Link::Base,
             _ => CHAIN.iter().copied().find(|&l| covers(l, cp)).unwrap_or(Link::Base),
         };
-        if link != Link::Base || fold_math(cp).is_some() {
+        // So is a mark no face has, which `run_text_live` leaves out.
+        if link != Link::Base || fold_math(cp).is_some() || (is_droppable(cp) && !covers(Link::Base, cp)) {
             mixed = true;
         }
         let end = off + ch.len_utf8();
@@ -1485,7 +1491,30 @@ fn run_text_live(link: Link, s: &str) -> std::borrow::Cow<'_, str> {
             return out.into();
         }
     }
+    if link == Link::Base {
+        if let Some(t) = without_missing_marks(s, |cp| link_covers(Link::Base, cp)) {
+            return run_text_mono(link, &t).into_owned().into();
+        }
+    }
     run_text_mono(link, s)
+}
+
+/// ytnative: characters that mean nothing on their own, better left out than drawn as a box when
+/// no face has them: the marks and joiners riding on the character before them, the soft hyphen
+/// and the invisible operators.
+fn is_droppable(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(attaches_to_previous) || matches!(cp, 0x00AD | 0x2060..=0x2064)
+}
+
+/// ytnative: the general combining accents (not the marks of one script, nor the emoji keycap).
+fn is_diacritic(cp: u32) -> bool {
+    matches!(cp, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20DC | 0xFE20..=0xFE2F)
+}
+
+/// A base run without the [`is_droppable`] characters the base face lacks; `None` when it has none.
+fn without_missing_marks(s: &str, covers: impl Fn(u32) -> bool) -> Option<String> {
+    let missing = |c: char| is_droppable(c as u32) && !covers(c as u32);
+    s.chars().any(missing).then(|| s.chars().filter(|&c| !missing(c)).collect())
 }
 
 /// The monochrome face's ytnative stand-in for a colour emoji: its 😀, whose advance every emoji
@@ -3614,6 +3643,26 @@ mod tests {
         assert_eq!(drawn(Link::Emoji, "\u{FE0F}"), "");
         // every other link is handed its text untouched
         assert_eq!(drawn(Link::Cjk, "君の名は"), "君の名は");
+    }
+
+    /// Fancy text with an accent on every letter (a YouTube comment): one run of the base face, also
+    /// where a fallback face has the accent (the television's does, at full width), and an accent
+    /// the base face lacks is left out.
+    #[test]
+    fn accents_on_every_letter_stay_in_the_base_face() {
+        let base = fontcov::shipped("appfont.ttf").as_ref().expect("base face");
+        let split = |s: &str| split_runs_with(s, |l, cp| if l == Link::Base { base.contains(cp) } else { l == Link::Sys });
+        let drawn = |s: &str| without_missing_marks(s, |cp| base.contains(cp));
+        for mark in ['\u{0330}', '\u{0331}', '\u{0332}', '\u{0333}', '\u{0305}', '\u{0336}'] {
+            let s: String = "You're absolutely right to click".chars().flat_map(|c| [c, mark]).collect();
+            assert!(split(&s).is_none(), "U+{:04X} is not in the base face", mark as u32);
+            assert_eq!(drawn(&s), None);
+        }
+        let s: String = "You're absolutely right to click".chars().flat_map(|c| [c, '\u{0324}']).collect();
+        let r = split(&s).expect("a run to rewrite");
+        assert_eq!((r.n, r.at[0]), (1, (Link::Base, 0, s.len())));
+        assert_eq!(drawn(&s).as_deref(), Some("You're absolutely right to click"));
+        assert_eq!(drawn("soft\u{00AD}hyphen").as_deref(), Some("softhyphen"));
     }
 
     fn split(s: &str) -> Option<Runs> {
