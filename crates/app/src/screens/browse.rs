@@ -1,7 +1,7 @@
 //! The root screen: a sidebar of sections (SmartTube style) and a grid of the selected section's
 //! cards. Moving onto a sidebar section with the keys switches to it once the focus rests there
-//! (`NAV_SETTLE_MS`), so Right goes straight into its cards; OK (or a click) switches at once and
-//! reloads it. The pointer only moves the selection. OK on a card opens it; holding OK opens the
+//! (`NAV_SETTLE_MS`), so Right goes straight into its cards; OK (or a click) opens it at once,
+//! reloaded, the sidebar closed. The pointer only moves the selection. OK on a card opens it; holding OK opens the
 //! card's menu; the grid pages in more cards as you scroll.
 
 use super::common;
@@ -385,6 +385,10 @@ impl BrowseScreen {
                 self.switch(*s, cx, fx);
                 // Reload on explicit OK so the feed can be refreshed.
                 fx.push(Fx::App(YtFx::Load(self.key())));
+                // And into it, as OK on a pinned playlist does (#95): the closed sidebar gives the
+                // focus to the first card, once there is one (`reconcile`).
+                self.nav_open.set(false);
+                fx.invalidate(plx_machine::present::Provenance::Input);
             }
             NavItem::Search => fx.push(Fx::Nav(NavOp::Push(YtArg::Search))),
             NavItem::Group(id, _) => fx.push(Fx::Nav(NavOp::Push(YtArg::SidebarFeed(FeedKey::Group(id.clone()))))),

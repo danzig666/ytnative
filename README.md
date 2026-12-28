@@ -96,8 +96,8 @@ Everything SmartTube users expect, rebuilt for webOS:
   channel group renamed or deleted the same way.
 - Mark as watched (a video, or a channel's loaded videos), Share as a QR code, original
   (untranslated) titles.
-- Hidden sidebar that slides in from the leftmost tile or with BACK; a section opens with OK or a
-  click, double BACK exits.
+- Hidden sidebar that slides in from the leftmost tile or with BACK; OK or a click opens a section
+  and reloads it, Right opens it as it is, double BACK exits.
 - Notifications: the newest videos of the channels whose bell is set to All videos.
 - Titles under thumbnails, configurable card size, OLED black background, accent colours,
   optional clock on the video lists.
