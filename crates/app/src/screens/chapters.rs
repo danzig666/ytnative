@@ -91,7 +91,7 @@ impl ChaptersScreen {
     }
     /// The chapter being played.
     fn current(cx: &Cx<'_, YtHost>, ch: &[(String, u64)]) -> usize {
-        let pos = cx.views.player.position_ms;
+        let pos = cx.views.player.shown_ms();
         ch.iter().rposition(|c| c.1 <= pos).unwrap_or(0)
     }
 }

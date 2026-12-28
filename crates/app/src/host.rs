@@ -3293,6 +3293,10 @@ impl AppRig {
             self.player.same_volume = s.same_volume;
         }
         self.player.start(video_id, self.session.clone(), prefs, extras, start);
+        if let Some(ms) = start.filter(|ms| *ms > 2000) {
+            let secs = card_secs.or(stored.map(|(_, d, _)| d)).filter(|d| *d > 0);
+            self.player.status.lock().unwrap().starts_at(ms, secs.map(|d| d * 1000));
+        }
         // The new session's window is full screen: a rect in force (comments beside the video) is
         // placed again on the next frame.
         self.video_applied = [0, 0, 1920, 1080];

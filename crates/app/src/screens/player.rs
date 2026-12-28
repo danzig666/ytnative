@@ -194,7 +194,7 @@ impl PlayerScreen {
         let st = cx.views.player;
         if cx.views.store.settings.seek_confirm && !st.live && st.duration_ms > 0 {
             // "Confirm seeking with OK": the target moves on the bar; OK jumps there.
-            let from = self.seek_target.unwrap_or(st.position_ms) as i64;
+            let from = self.seek_target.unwrap_or(st.shown_ms()) as i64;
             self.seek_target = Some((from + dir * step).clamp(0, st.duration_ms as i64) as u64);
             self.preview_until = u32::MAX;
             self.show_hud(cx, fx);
@@ -295,6 +295,66 @@ const OSD_QUALITY: usize = 18;
 const OSD_ZOOM: usize = 19;
 /// Vertical layout of the controls.
 const ROW_A_Y: f32 = 806.0;
+
+/// The seek bar's line in `bar`, one piece per chapter (`cuts`: their edges, 0..1) with a small
+/// clear gap between, `played` up to `frac` over `rest`. With `to_come` (the time now) the video
+/// is still on its way to `frac`: the stretch up to there breathes, and a light runs along it.
+fn draw_seek_line(p: plx_ui::Painter, bar: Rect, cuts: &[f32], frac: f32, rest: [f32; 4], played: [f32; 4], to_come: Option<u32>) {
+    let px = bar.x + bar.w * frac;
+    let done = match to_come {
+        Some(now) => with_alpha(played, played[3] * breath(now)),
+        None => played,
+    };
+    for c in cuts.windows(2) {
+        let gap = if c[1] < 1.0 { 4.0 } else { 0.0 };
+        let (x0, x1) = (bar.x + bar.w * c[0], bar.x + bar.w * c[1] - gap);
+        if x1 <= x0 {
+            continue;
+        }
+        ui::fill(p, Rect::new(x0, bar.y, x1 - x0, bar.h), bar.h / 2.0, rest);
+        let f1 = x1.min(px);
+        if f1 <= x0 {
+            continue;
+        }
+        ui::fill(p, Rect::new(x0, bar.y, f1 - x0, bar.h), bar.h / 2.0, done);
+        if let Some(now) = to_come {
+            // Short of the piece's round ends.
+            let (l, r) = (x0 + bar.h / 2.0, f1 - bar.h / 2.0);
+            let head = glint_at(now, bar.x, px);
+            for i in 0..GLINT_SLICES {
+                let w = GLINT_W / GLINT_SLICES as f32;
+                let s0 = head - GLINT_W + i as f32 * w;
+                let (a, b) = (s0.max(l), (s0 + w).min(r));
+                if b > a {
+                    let t = (i as f32 + 0.5) / GLINT_SLICES as f32;
+                    ui::fill(p, Rect::new(a, bar.y, b - a, bar.h), 0.0, [1.0, 1.0, 1.0, 0.85 * (t * std::f32::consts::PI).sin().powi(2)]);
+                }
+            }
+        }
+    }
+    if to_come.is_some() {
+        ui::animating();
+    }
+}
+
+/// The light that runs along the seek bar while the video is on its way: its width, in slices.
+const GLINT_W: f32 = 280.0;
+const GLINT_SLICES: usize = 28;
+/// One run of the light, and one breath of the line under it (ms).
+const GLINT_MS: u32 = 1500;
+
+/// How strong the stretch still to come is drawn (0.35..0.7 of the played colour).
+fn breath(now_ms: u32) -> f32 {
+    let t = (now_ms % GLINT_MS) as f32 / GLINT_MS as f32;
+    0.525 - 0.175 * (t * std::f32::consts::TAU).cos()
+}
+
+/// The light's front edge: it enters at the bar's start `x0` and has left past the knob at `x1`
+/// when the next run starts, so it never jumps.
+fn glint_at(now_ms: u32, x0: f32, x1: f32) -> f32 {
+    let t = (now_ms % GLINT_MS) as f32 / GLINT_MS as f32;
+    x0 + (x1 - x0 + GLINT_W) * t
+}
 
 /// YouTube's "most replayed" graph, a soft curve standing on the seek bar (`bar`), at most
 /// `height` tall. Over a SponsorBlock segment marked on the bar it takes the segment's colour,
@@ -1738,7 +1798,7 @@ impl Screen<YtHost> for PlayerScreen {
             }
             // The chapter being played, at the right end of that line, in the room the line leaves.
             if let Some(w) = &ex.watch {
-                if let Some(i) = yt_core::watch::chapter_at(&w.chapters, self.seek_target.unwrap_or(st.position_ms)) {
+                if let Some(i) = yt_core::watch::chapter_at(&w.chapters, self.seek_target.unwrap_or(st.shown_ms())) {
                     let room = 1824.0 - (bx + 48.0);
                     if room > 120.0 {
                         let t = format!("\u{25B6} {}", w.chapters[i].title);
@@ -1757,7 +1817,7 @@ impl Screen<YtHost> for PlayerScreen {
         let bar_focus = self.osd_sel.is_none();
         let bh = if bar_focus { 12.0 } else { 8.0 };
         let bar = Rect::new(96.0, BAR_Y + 4.0 - bh / 2.0, 1728.0, bh);
-        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.position_ms) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.shown_ms()) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
         {
             let mut cuts: Vec<f32> = vec![0.0];
             if st.duration_ms > 0 {
@@ -1766,19 +1826,8 @@ impl Screen<YtHost> for PlayerScreen {
                 }
             }
             cuts.push(1.0);
-            let px = bar.x + bar.w * frac;
-            for w in cuts.windows(2) {
-                let gap = if w[1] < 1.0 { 4.0 } else { 0.0 };
-                let (x0, x1) = (bar.x + bar.w * w[0], bar.x + bar.w * w[1] - gap);
-                if x1 <= x0 {
-                    continue;
-                }
-                ui::fill(p, Rect::new(x0, bar.y, x1 - x0, bar.h), bar.h / 2.0, [1.0, 1.0, 1.0, 0.28]);
-                let f1 = x1.min(px);
-                if f1 > x0 {
-                    ui::fill(p, Rect::new(x0, bar.y, f1 - x0, bar.h), bar.h / 2.0, ui::accent());
-                }
-            }
+            let to_come = (self.seek_target.is_none() && st.heading_there()).then_some(cx.views.now_ms);
+            draw_seek_line(p, bar, &cuts, frac, [1.0, 1.0, 1.0, 0.28], ui::accent(), to_come);
         }
         if st.duration_ms > 0 && s.most_replayed {
             if let Some(w) = &ex.watch {
@@ -1845,7 +1894,7 @@ impl Screen<YtHost> for PlayerScreen {
             if let Some(t) = ending_text(st, s) {
                 ui::text_tabular(p, f.measure, &t, 1824.0, ROW_B_Y + 2.0, 26, ui::DIM, ui::ALIGN_RIGHT, false);
             }
-            let pos = format!("{}  /  {}", ui::fmt_time(self.seek_target.unwrap_or(st.position_ms)), ui::fmt_time(st.duration_ms));
+            let pos = format!("{}  /  {}", ui::fmt_time(self.seek_target.unwrap_or(st.shown_ms())), ui::fmt_time(st.duration_ms));
             ui::text_tabular(p, f.measure, &pos, 1824.0, ROW_B_Y + 34.0, 28, ui::WHITE, ui::ALIGN_RIGHT, false);
         }
         if !compact {
@@ -1955,7 +2004,7 @@ impl Screen<YtHost> for PlayerScreen {
         }
         let mut toast_y = 540.0; // above the title and the controls
         if let Some((bar, frac)) = preview {
-            let at = self.seek_target.unwrap_or(st.position_ms);
+            let at = self.seek_target.unwrap_or(st.shown_ms());
             let frame_top = storyboard_preview(p, st, at, bar, frac);
             // The chapter there, over the frame. Without a frame just above the bar, when the
             // title's line (which names it too) is away.
@@ -2131,7 +2180,7 @@ impl PlayerScreen {
         // Time and chapter over the bar, the length at its right end.
         let time_y = 788.0 + dy;
         // Where a seek waiting for OK goes, else the playhead.
-        let shown_ms = self.seek_target.unwrap_or(st.position_ms);
+        let shown_ms = self.seek_target.unwrap_or(st.shown_ms());
         let left = ui::fmt_time(shown_ms);
         let chapter = w.and_then(|w| yt_core::watch::chapter_at(&w.chapters, shown_ms).map(|i| format!(" \u{2022} {}", w.chapters[i].title)));
         if st.live {
@@ -2154,7 +2203,7 @@ impl PlayerScreen {
         let bh = if bar_focus { 8.0 } else { 5.0 };
         let bar = Rect::new(96.0, 836.0 + dy - bh / 2.0, 1728.0, bh);
         self.yt_bar = bar;
-        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.position_ms) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let frac = if st.duration_ms > 0 { (self.seek_target.unwrap_or(st.shown_ms()) as f32 / st.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
         let mut cuts: Vec<f32> = vec![0.0];
         if st.duration_ms > 0 {
             if let Some(w) = w {
@@ -2163,18 +2212,8 @@ impl PlayerScreen {
         }
         cuts.push(1.0);
         let px = bar.x + bar.w * frac;
-        for c in cuts.windows(2) {
-            let gap = if c[1] < 1.0 { 4.0 } else { 0.0 };
-            let (x0, x1) = (bar.x + bar.w * c[0], bar.x + bar.w * c[1] - gap);
-            if x1 <= x0 {
-                continue;
-            }
-            ui::fill(p, Rect::new(x0, bar.y, x1 - x0, bar.h), bar.h / 2.0, [1.0, 1.0, 1.0, 0.32]);
-            let f1 = x1.min(px);
-            if f1 > x0 {
-                ui::fill(p, Rect::new(x0, bar.y, f1 - x0, bar.h), bar.h / 2.0, [1.0, 1.0, 1.0, 0.95]);
-            }
-        }
+        let to_come = (self.seek_target.is_none() && st.heading_there()).then_some(cx.views.now_ms);
+        draw_seek_line(p, bar, &cuts, frac, [1.0, 1.0, 1.0, 0.32], [1.0, 1.0, 1.0, 0.95], to_come);
         if st.duration_ms > 0 && s.most_replayed {
             if let Some(w) = w {
                 // Lower here: the time and chapter line sits just above.
@@ -2353,7 +2392,7 @@ impl PlayerScreen {
             }
         }
         if let Some((bar, frac)) = preview {
-            storyboard_preview(p, st, self.seek_target.unwrap_or(st.position_ms), bar, frac);
+            storyboard_preview(p, st, self.seek_target.unwrap_or(st.shown_ms()), bar, frac);
         }
         common::toast_at(p, cx, 560.0 + dy);
     }
@@ -2377,10 +2416,10 @@ fn digit_key(sym: u32, wcode: u32) -> Option<u64> {
 /// wall-clock time the video ends at the current speed; `None` when off (or live / finished).
 pub fn ending_text(st: &crate::host::PlayerView, s: &crate::settings::Settings) -> Option<String> {
     use crate::settings::ControlsTime;
-    if st.live || st.duration_ms <= st.position_ms {
+    if st.live || st.duration_ms <= st.shown_ms() {
         return None;
     }
-    let left = st.duration_ms - st.position_ms;
+    let left = st.duration_ms - st.shown_ms();
     match s.controls_time {
         ControlsTime::Off => None,
         ControlsTime::Remaining => Some(crate::i18n::tr("{} left").replace("{}", &ui::fmt_time(left))),
@@ -3236,7 +3275,7 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod seek_tests {
-    use super::{chapter_plate, PlayerScreen, Rect};
+    use super::{breath, chapter_plate, glint_at, PlayerScreen, Rect, GLINT_MS, GLINT_W};
 
     #[test]
     fn the_seek_chapter_stays_within_the_bar_and_over_the_frame() {
@@ -3250,6 +3289,13 @@ mod seek_tests {
         }
         let r = chapter_plate(200.0, bar, 0.5, 638.0);
         assert_eq!(r.x + r.w / 2.0, 960.0, "centred on the playhead");
+    }
+
+    #[test]
+    fn the_light_on_the_seek_bar_runs_from_the_start_past_the_knob() {
+        assert_eq!(glint_at(0, 96.0, 900.0), 96.0, "just entering");
+        assert!(glint_at(GLINT_MS - 1, 96.0, 900.0) - GLINT_W > 895.0, "all but gone at the end of a run");
+        assert!((0..GLINT_MS).all(|t| (0.34..0.71).contains(&breath(t))));
     }
 
     #[test]

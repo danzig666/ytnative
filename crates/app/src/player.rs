@@ -266,6 +266,7 @@ impl Status {
     /// and holds it while the player gets there.
     pub fn begin_seek(&mut self, to_ms: u64) {
         self.position_ms = to_ms;
+        self.start_seek = None; // the viewer's own seek is the place to show now
         self.seek_hold = Some((to_ms, std::time::Instant::now()));
     }
 
@@ -285,6 +286,38 @@ impl Status {
         self.position_ms = t;
         if self.start_seek.is_some_and(|(to, until)| t + 5_000 >= to || std::time::Instant::now() >= until) {
             self.start_seek = None;
+        }
+    }
+
+    /// The place to show on the seek bar: where the video is, or where it will go on once a
+    /// start's resume seek is through (the pipeline reports the start's 0:00 meanwhile).
+    pub fn shown_ms(&self) -> u64 {
+        match self.start_seek {
+            Some((to, _)) if self.start_seek_pending() => to,
+            _ => self.position_ms,
+        }
+    }
+
+    /// The video is still on its way to [`shown_ms`](Self::shown_ms), a place past its start: it
+    /// loads (a resume, a seek that loads again) or its resume seek is not through yet.
+    pub fn heading_there(&self) -> bool {
+        let loading = match self.phase {
+            Phase::Idle | Phase::Resolving | Phase::Loading => true,
+            Phase::Playing | Phase::Paused => self.start_seek_pending(),
+            _ => false,
+        };
+        loading && self.duration_ms > 0 && self.shown_ms() > 0
+    }
+
+    /// A start at `start_ms` was asked for: the seek bar shows that place (and `duration_ms`, when
+    /// the length is known from before) while the video is still being looked up, not 0:00.
+    pub fn starts_at(&mut self, start_ms: u64, duration_ms: Option<u64>) {
+        // (Past Resolving the worker has filled in both.)
+        if self.phase == Phase::Resolving {
+            self.position_ms = start_ms;
+            if self.duration_ms == 0 {
+                self.duration_ms = duration_ms.unwrap_or(0);
+            }
         }
     }
 
@@ -716,7 +749,7 @@ impl Player {
         if self.feed.active() {
             return self.feed.seek_to(to_ms);
         }
-        let pos = self.status.lock().unwrap().position_ms as i64;
+        let pos = self.status.lock().unwrap().shown_ms() as i64;
         self.seek_by(to_ms as i64 - pos);
     }
 
@@ -809,8 +842,8 @@ impl Player {
         let clamp = |to: i64, dur: i64| if dur > 0 { to.clamp(0, (dur - 1000).max(0)) } else { to.max(0) };
         let (pos, dur) = {
             let mut s = self.status.lock().unwrap();
-            let to = clamp(s.position_ms as i64 + delta_ms, s.duration_ms as i64);
-            let before = s.position_ms as i64;
+            let before = s.shown_ms() as i64;
+            let to = clamp(before + delta_ms, s.duration_ms as i64);
             s.begin_seek(to as u64); // shown at once; the player's reports take over once it is there
             (before, s.duration_ms as i64)
         };
@@ -1532,13 +1565,37 @@ mod pick_track_tests {
 
 #[cfg(test)]
 mod seek_hold_tests {
-    use super::Status;
+    use super::{Phase, Status};
 
     #[test]
     fn only_webos_tv_lite_counts_as_lite() {
         assert!(super::lite_name("webOS TV Lite"));
         assert!(!super::lite_name("webOS TV"));
         assert!(!super::lite_name(""));
+    }
+
+    #[test]
+    fn a_resume_shows_its_place_until_the_video_gets_there() {
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let mut s = Status { phase: Phase::Resolving, ..Default::default() };
+        assert!(!s.heading_there(), "from the beginning: nothing to show");
+        s.starts_at(300_000, Some(600_000));
+        assert_eq!((s.shown_ms(), s.duration_ms, s.heading_there()), (300_000, 600_000, true));
+        // The system player starts at 0:00 and seeks from there.
+        s.phase = Phase::Playing;
+        assert!(!s.heading_there());
+        s.start_seek = Some((300_000, soon()));
+        s.report_position(1_000);
+        assert_eq!((s.position_ms, s.shown_ms(), s.heading_there()), (1_000, 300_000, true));
+        s.report_position(299_000);
+        assert_eq!((s.shown_ms(), s.heading_there()), (299_000, false));
+        // The viewer's own seek meanwhile is what shows.
+        s.start_seek = Some((300_000, soon()));
+        s.begin_seek(60_000);
+        assert_eq!((s.shown_ms(), s.heading_there()), (60_000, false));
+        // Too late: the worker's own figures stay.
+        s.starts_at(1, Some(1));
+        assert_eq!((s.position_ms, s.duration_ms), (60_000, 600_000));
     }
 
     #[test]
@@ -1571,7 +1628,6 @@ mod seek_hold_tests {
 
     #[test]
     fn the_system_player_pausing_at_the_end_is_the_end() {
-        use super::Phase;
         let at = |pos: u64, rate: f32, asked: bool| {
             let mut s = Status { phase: Phase::Playing, position_ms: pos, duration_ms: 600_000, rate, pause_asked: asked, ..Default::default() };
             s.report_paused();

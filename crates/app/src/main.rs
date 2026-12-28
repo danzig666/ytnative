@@ -1327,7 +1327,7 @@ fn mini_draw(rig: &AppRig) {
     let line = mini::line_alpha(m.remind, m.chrome, black);
     if line > 0.0 && st.duration_ms > 0 {
         let (bx, by, bw) = (x + RING, y + h - RING - 4.0, w - 2.0 * RING);
-        let share = (st.position_ms as f32 / st.duration_ms as f32).clamp(0.0, 1.0);
+        let share = (st.shown_ms() as f32 / st.duration_ms as f32).clamp(0.0, 1.0);
         let mut done = ui::accent();
         done[3] *= line;
         ui::fill(p, Rect::new(bx, by, bw, 4.0), 0.0, [1.0, 1.0, 1.0, 0.3 * line]);

@@ -4,3 +4,4 @@
 - New setting: Settings > Account & about > "Hide the guest in the account switcher". Off by default. Thanks @pspzockerscene for the suggestion (#94)
 - New: Left closes the player's chapter list too, as Back does. Thanks @pspzockerscene for the suggestion (#91)
 - The setting for switching accounts with one press now says that holding OK opens the list. Thanks @pspzockerscene for the suggestion (#87)
+- New: when a video resumes (after the screen saver, for example), the seek bar shows right away where it will go on, and a light runs along it up to that point while the video loads. Before, it stood at 0:00 until the video played

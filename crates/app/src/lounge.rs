@@ -142,9 +142,9 @@ impl Lounge {
         };
         let st = Status {
             state,
-            current_time: s.position_ms as f64 / 1000.0,
+            current_time: s.shown_ms() as f64 / 1000.0,
             duration: s.duration_ms as f64 / 1000.0,
-            loaded_time: s.position_ms as f64 / 1000.0,
+            loaded_time: s.shown_ms() as f64 / 1000.0,
             cpn: None,
         };
         if now_playing {
