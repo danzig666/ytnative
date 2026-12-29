@@ -1,3 +1,4 @@
 - New: "Google Font for subtitles" lists the fonts to choose from: the popular ones that have the letters of your subtitle language, and matching ones as you type a name.
 - Fixed: a Google Font for subtitles now also draws Arabic, Hebrew, Hindi, Thai and other such scripts when the font has their letters. Before, those subtitles always stayed in the app's own font. Thanks @CaptechOmar for the report (#99)
 - Fixed: "When a video ends" also applies when the TV's player stops or fails in a video's last seconds without reporting the end. The video could stay on screen or start over. Thanks @StormPooper for the report (#41)
+- When a video comes back after a screen saver or another app, its seek bar shows where it will go on, also when the controls were hidden.

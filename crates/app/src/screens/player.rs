@@ -111,6 +111,9 @@ pub struct PlayerScreen {
     /// (direction, when the step last grew, the step in ms). `seek_repeat`: this key is a repeat.
     seek_run: Option<(i64, u32, i64)>,
     seek_repeat: bool,
+    /// Started without the controls (a video that follows another, a dark screen) and has not
+    /// played yet: nothing comes up over its loading either ([`Self::coming_back`]).
+    quiet_start: bool,
     state: State,
 }
 
@@ -148,7 +151,14 @@ impl PlayerScreen {
             compact: false,
             seek_run: None,
             seek_repeat: false,
+            quiet_start: false,
         }
+    }
+
+    /// The controls are hidden and the video is on its way back to where it was (after a screen
+    /// saver or another app took the decoder): the seek bar shows alone, until it plays.
+    fn coming_back(&self, st: &crate::host::PlayerView) -> bool {
+        bar_comes_up(self.hud, self.quiet_start, st)
     }
 
     /// The "Video details" panel is shown: switched on, and not over the audio-only black
@@ -295,6 +305,11 @@ const OSD_QUALITY: usize = 18;
 const OSD_ZOOM: usize = 19;
 /// Vertical layout of the controls.
 const ROW_A_Y: f32 = 806.0;
+
+/// See [`PlayerScreen::coming_back`].
+fn bar_comes_up(hud: bool, quiet_start: bool, st: &crate::player::Status) -> bool {
+    !hud && !quiet_start && st.heading_there()
+}
 
 /// The seek bar's line in `bar`, one piece per chapter (`cuts`: their edges, 0..1) with a small
 /// clear gap between, `played` up to `frac` over `rest`. With `to_come` (the time now) the video
@@ -939,6 +954,7 @@ impl Machine<YtHost> for PlayerScreen {
                 let moved_on = MOVED_ON.with(|m| m.replace(false));
                 if dark || (moved_on && !cx.views.store.settings.hud_on_next_video) {
                     self.hud = false;
+                    self.quiet_start = true;
                     // No button stays selected under hidden controls: the keys would go to it
                     // (OK toggling pause, Left / Right not seeking) instead of the player.
                     self.osd_sel = None;
@@ -1029,6 +1045,9 @@ impl Machine<YtHost> for PlayerScreen {
             }
             ScreenEvent::Timer(T_TICK) => {
                 let p = cx.views.player;
+                if matches!(p.phase, Phase::Playing | Phase::Paused) && p.video_id == self.video_id && !p.heading_there() {
+                    self.quiet_start = false;
+                }
                 // Screen dimming after the timeout without a key press (while playing).
                 {
                     let s = &cx.views.store.settings;
@@ -1667,13 +1686,14 @@ impl Screen<YtHost> for PlayerScreen {
             crate::ambient::draw(p, st, cx.views.store.settings.ambient_mode && !st.audio_only, cx.views.now_ms);
         }
         let ex = st.extras.clone();
+        let bar_only = self.coming_back(st);
         // (Not under the YouTube style's suggestions, which come up over the middle of the picture.)
         if cx.views.store.settings.subtitles && !(self.sugg_sel.is_some() && yt_style(cx)) {
             if let Some(cue) = yt_core::captions::cue_at(&ex.cues, st.position_ms) {
                 // With the controls up: just above their top line (the line above the title when
                 // it has the AI tag or the playlist, else the title; the YouTube style's times), or
                 // higher if the subtitle offset already puts them there.
-                let osd_top = match (self.hud, yt_style(cx)) {
+                let osd_top = match (self.hud || bar_only, yt_style(cx)) {
                     (false, _) => None,
                     (true, true) => Some(784.0),
                     (true, false) if ex.watch.as_ref().is_some_and(|w| w.how_made.is_some()) || playing_list(cx, &self.video_id).is_some() => Some(604.0),
@@ -1712,13 +1732,14 @@ impl Screen<YtHost> for PlayerScreen {
             return;
         }
         // Hidden controls stay hidden while the video loads too (a video that follows another
-        // starts without them unless the setting asks for them); a failure brings them up.
-        if !self.hud && !matches!(st.phase, Phase::Failed(_)) {
+        // starts without them unless the setting asks for them); a failure brings them up, and a
+        // video coming back shows its seek bar.
+        if !self.hud && !bar_only && !matches!(st.phase, Phase::Failed(_)) {
             common::toast(p, cx);
             return;
         }
         if yt_style(cx) {
-            self.draw_youtube(p, f.measure, cx);
+            self.draw_youtube(p, f.measure, cx, bar_only);
             return;
         }
         let s = &cx.views.store.settings;
@@ -1731,7 +1752,7 @@ impl Screen<YtHost> for PlayerScreen {
         }
         // Seeking from the bar: only the bar, the times and the storyboard frame (SmartTube's
         // compact mode); the title and the buttons come back with another key.
-        let compact = self.compact && self.osd_sel.is_none();
+        let compact = bar_only || (self.compact && self.osd_sel.is_none());
         // A gradient from the picture into the controls (SmartTube's player background).
         p.rect(Rect::new(0.0, 536.0, 1920.0, 244.0), 0.0, [0.0, 0.0, 0.0, 0.0], ui::dimmed([0.0, 0.0, 0.0, 0.82]), 0.0);
         ui::fill(p, Rect::new(0.0, 780.0, 1920.0, 300.0), 0.0, [0.0, 0.0, 0.0, 0.82]);
@@ -2117,33 +2138,11 @@ const YT_FOCUS_INK: [f32; 4] = [0.06, 0.06, 0.07, 1.0];
 
 
 impl PlayerScreen {
-    fn draw_youtube(&mut self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, YtHost>) {
-        use ui::icon::Kind;
+    /// The title and the lines under it, and the clock.
+    fn draw_youtube_title(&self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, YtHost>) {
         let st = cx.views.player;
         let s = &cx.views.store.settings;
-        let mut preview: Option<(Rect, f32)> = None;
-        let ex = &st.extras;
-        let w = ex.watch.as_ref();
-        // Browsing a row below the first: the rows take the screen.
-        if self.sugg_sel.is_some() && self.sugg_row(cx).is_some_and(|r| r > 0) {
-            self.yt_rects.clear();
-            self.draw_rows_full(p, m, cx);
-            return;
-        }
-        let all_rows = rows(cx, &self.video_id);
-        // Browsing the first row lifts the controls; the row comes up under them.
-        let dy = if self.sugg_sel.is_some() { -330.0 } else { 0.0 };
-        self.yt_rects.clear();
-
-        // Shades: from the top into the picture, and from the picture into the controls.
-        p.rect(Rect::new(0.0, 0.0, 1920.0, 360.0), 0.0, ui::dimmed([0.0, 0.0, 0.0, 0.72]), [0.0, 0.0, 0.0, 0.0], 0.0);
-        if self.sugg_sel.is_some() {
-            ui::fill(p, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, [0.0, 0.0, 0.0, 0.78]);
-        } else {
-            p.rect(Rect::new(0.0, 560.0, 1920.0, 300.0), 0.0, [0.0, 0.0, 0.0, 0.0], ui::dimmed([0.0, 0.0, 0.0, 0.8]), 0.0);
-            ui::fill(p, Rect::new(0.0, 860.0, 1920.0, 220.0), 0.0, [0.0, 0.0, 0.0, 0.8]);
-        }
-
+        let w = st.extras.watch.as_ref();
         // Title (up to two lines) and channel, views, age under it.
         let mut y = 64.0;
         // The second line holds the rest of a long title, gliding when it does not fit.
@@ -2191,6 +2190,41 @@ impl PlayerScreen {
         }
         if s.show_clock {
             ui::text(p, &common::clock(&cx.views), 1824.0, 64.0, 40, ui::WHITE, ui::ALIGN_RIGHT, true);
+        }
+    }
+
+    /// `bar_only`: just the seek bar and its times ([`Self::coming_back`]).
+    fn draw_youtube(&mut self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, YtHost>, bar_only: bool) {
+        use ui::icon::Kind;
+        let st = cx.views.player;
+        let s = &cx.views.store.settings;
+        let mut preview: Option<(Rect, f32)> = None;
+        let ex = &st.extras;
+        let w = ex.watch.as_ref();
+        // Browsing a row below the first: the rows take the screen.
+        if self.sugg_sel.is_some() && self.sugg_row(cx).is_some_and(|r| r > 0) {
+            self.yt_rects.clear();
+            self.draw_rows_full(p, m, cx);
+            return;
+        }
+        let all_rows = rows(cx, &self.video_id);
+        // Browsing the first row lifts the controls; the row comes up under them.
+        let dy = if self.sugg_sel.is_some() { -330.0 } else { 0.0 };
+        self.yt_rects.clear();
+
+        // Shades: from the top into the picture, and from the picture into the controls.
+        if !bar_only {
+            p.rect(Rect::new(0.0, 0.0, 1920.0, 360.0), 0.0, ui::dimmed([0.0, 0.0, 0.0, 0.72]), [0.0, 0.0, 0.0, 0.0], 0.0);
+        }
+        if self.sugg_sel.is_some() {
+            ui::fill(p, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, [0.0, 0.0, 0.0, 0.78]);
+        } else {
+            p.rect(Rect::new(0.0, 560.0, 1920.0, 300.0), 0.0, [0.0, 0.0, 0.0, 0.0], ui::dimmed([0.0, 0.0, 0.0, 0.8]), 0.0);
+            ui::fill(p, Rect::new(0.0, 860.0, 1920.0, 220.0), 0.0, [0.0, 0.0, 0.0, 0.8]);
+        }
+
+        if !bar_only {
+            self.draw_youtube_title(p, m, cx);
         }
 
         // Time and chapter over the bar, the length at its right end.
@@ -2255,6 +2289,11 @@ impl PlayerScreen {
         }
         if bar_focus {
             ui::fill(p, Rect::new(px - 12.0, bar.y + bar.h / 2.0 - 12.0, 24.0, 24.0), 12.0, ui::WHITE);
+        }
+
+        if bar_only {
+            common::toast(p, cx);
+            return;
         }
 
         // The row of controls.
@@ -3302,6 +3341,24 @@ mod refusal_tests {
         assert_eq!(refusal_text("no client could play abc: Profile(tv): ERROR boom", false), None);
         assert_eq!(refusal_text("Sign in to confirm you're not a bot", true), Some("YouTube is checking this network for bots. Try again in a few minutes."));
         assert_eq!(refusal_text("Sign in to confirm you're not a bot", false), Some("YouTube asks to confirm you're not a bot: try again later, or sign in."));
+    }
+}
+
+#[cfg(test)]
+mod coming_back_tests {
+    use super::{bar_comes_up, Phase};
+    use crate::player::Status;
+
+    #[test]
+    fn a_video_on_its_way_back_shows_its_bar_with_the_controls_hidden() {
+        let mut st = Status { phase: Phase::Resolving, ..Default::default() };
+        assert!(!bar_comes_up(false, false, &st), "from the beginning: only the spinner");
+        st.starts_at(300_000, Some(600_000));
+        assert!(bar_comes_up(false, false, &st));
+        assert!(!bar_comes_up(true, false, &st), "the controls are up anyway");
+        assert!(!bar_comes_up(false, true, &st), "a next video asked to start without them");
+        st.phase = Phase::Playing;
+        assert!(!bar_comes_up(false, false, &st), "there: it goes");
     }
 }
 
