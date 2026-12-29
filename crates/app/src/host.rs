@@ -705,6 +705,8 @@ pub struct AppRig {
     /// the video already retried once after an error, so a lasting fault ends in the error.
     played: Option<String>,
     error_retried: Option<String>,
+    /// The position the player last reported and since when, for `Status::silent_end`.
+    still_at: (u64, u32),
     /// Continuation tokens asked for because the row's last part added nothing, with how many
     /// such parts in a row came before ([`AppRig::more_shelf`]).
     empty_shelf_tries: std::collections::HashMap<String, u8>,
@@ -849,6 +851,7 @@ impl AppRig {
             resume_late: None,
             played: None,
             error_retried: None,
+            still_at: (0, 0),
             empty_shelf_tries: Default::default(),
             empty_page_tries: Default::default(),
             pins_account: String::new(),
@@ -1808,6 +1811,16 @@ impl AppRig {
                     _ => {}
                 }
             }
+        }
+        // The video is over though the player did not say so: what comes at the end comes now.
+        if self.player_view.position_ms != self.still_at.0 || self.player_view.phase != Phase::Playing {
+            self.still_at = (self.player_view.position_ms, self.now_ms);
+        }
+        if self.played.as_deref() == Some(self.player_view.video_id.as_str()) && self.player_view.silent_end(self.now_ms.wrapping_sub(self.still_at.1)) {
+            let v = &self.player_view;
+            crate::log(&format!("no end reported at {} of {} ms ({:?}, {}x): taken as the end", v.position_ms, v.duration_ms, v.phase, v.rate));
+            self.player.status.lock().unwrap().phase = Phase::Ended;
+            self.player_view.phase = Phase::Ended;
         }
         // A playback error part way into a video (the TV's player gave up: "Playing error"):
         // the same video again from where it stopped, once, as SmartTube restarts its player

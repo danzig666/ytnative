@@ -20,7 +20,7 @@
 //! building it means changing the unit of work from a *string* to a **run**:
 //!
 //!   1. split the string into maximal runs, each entirely drawable by ONE face
-//!      ([`split_runs`], deciding per character through [`plx_base::fontcov`]),
+//!      ([`split_runs_with`], deciding per character through [`plx_base::fontcov`]),
 //!   2. render each run with its own face,
 //!   3. composite the run surfaces side by side, **aligned on the baseline**, into one buffer,
 //!   4. upload that buffer exactly as a single-run string was uploaded before.
@@ -401,15 +401,33 @@ impl UserFace {
         self.bold.1.contains(cp) && self.regular.1.contains(cp)
     }
 
-    /// The whole of `s` can be drawn in it: SDL2_ttf reaches no glyph above U+FFFF and shapes
-    /// nothing. Emoji and the notes around lyrics are other faces' to draw.
-    fn draws(&self, s: &str) -> bool {
+    /// The whole of `s` can be drawn in it: SDL2_ttf reaches no glyph above U+FFFF, and the scripts
+    /// it cannot shape need the shaper (`shaper`: it is there). Emoji and the notes around lyrics
+    /// are other faces' to draw.
+    fn draws(&self, s: &str, shaper: impl Fn() -> bool) -> bool {
         s.chars().all(|c| {
             let cp = c as u32;
-            let shaped = matches!(cp, 0x0590..=0x109F | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE);
-            c.is_whitespace() || c.is_control() || others_draw(cp) || (!shaped && cp <= 0xFFFF && self.covers(cp))
+            c.is_whitespace() || c.is_control() || others_draw(cp) || (cp <= 0xFFFF && self.covers(cp) && (!needs_shaping(cp) || shaper()))
         })
     }
+
+    /// The chain's coverage for a string in this face: its letters are [`Link::Base`]'s, those that
+    /// need shaping [`Link::Arabic`]'s, whatever their script ([`shaped_face`] opens this face for
+    /// it). That link also takes the spaces and joiners between them.
+    fn link_covers(&self, link: Link, cp: u32) -> bool {
+        match link {
+            Link::Base => !needs_shaping(cp) && self.covers(cp),
+            Link::Arabic => self.covers(cp) || matches!(cp, 0x200C | 0x200D),
+            _ if needs_shaping(cp) => false,
+            l => link_covers(l, cp),
+        }
+    }
+}
+
+/// Hebrew, Arabic, the Indic and the South-East Asian scripts: SDL2_ttf would draw their letters
+/// unjoined, out of order or backwards.
+fn needs_shaping(cp: u32) -> bool {
+    matches!(cp, 0x0590..=0x109F | 0x1780..=0x17FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE)
 }
 
 fn others_draw(cp: u32) -> bool {
@@ -435,11 +453,17 @@ pub fn set_user_face(face: Option<UserFace>) {
             unsafe { TTF_CloseFont(f) };
         }
     }
+    for slot in FACES_USER.iter().flatten() {
+        let p = slot.swap(std::ptr::null_mut(), Ordering::Relaxed);
+        if !p.is_null() {
+            drop(std::mem::ManuallyDrop::into_inner(unsafe { crate::rtl::Face::borrow_raw(p) }));
+        }
+    }
 }
 
 /// `s` can be drawn in the user's face.
 pub fn user_face_draws(s: &str) -> bool {
-    user_face().is_some_and(|f| f.draws(s))
+    user_face().is_some_and(|f| f.draws(s, crate::rtl::available))
 }
 
 /// The user's face in place of the bold flag.
@@ -1229,6 +1253,9 @@ static FACES_HEBREW: [AtomicPtr<c_void>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
 static FACES_HEBREW_B: [AtomicPtr<c_void>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
+/// The shaping library's faces of the viewer's own font ([`UserFace`]), bold and regular.
+static FACES_USER: [[AtomicPtr<c_void>; FONT_SLOTS]; 2] =
+    [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS] }; 2];
 /// The script links' shaping faces, per link and size (one weight: bold draws regular).
 static FACES_SCRIPT: [[AtomicPtr<c_void>; FONT_SLOTS]; LINKS - 6] =
     [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS] }; LINKS - 6];
@@ -1324,6 +1351,21 @@ fn link_covers(link: Link, cp: u32) -> bool {
 /// not: the run falls back to the base face and its boxes.
 unsafe fn shaped_face(link: Link, sz: c_int, bold: c_int) -> Option<std::mem::ManuallyDrop<crate::rtl::Face>> {
     let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
+    if let (Link::Arabic, Some(user)) = (link, is_user_face(bold).then(user_face).flatten()) {
+        let (slot, file) = if bold & 1 != 0 { (&FACES_USER[0][sz], &user.bold.0) } else { (&FACES_USER[1][sz], &user.regular.0) };
+        let mut p = slot.load(Ordering::Relaxed);
+        if p.is_null() {
+            let Some(face) = crate::rtl::Face::open(file, sz as i32) else {
+                log_link_once(link, "shaping the viewer's face would not open");
+                return shaped_face(link, sz as c_int, bold & 1);
+            };
+            p = face.into_raw();
+            slot.store(p, Ordering::Relaxed);
+        }
+        return Some(crate::rtl::Face::borrow_raw(p));
+    }
+    // The subtitle fonts' `bold` names a face too (`EXTRA_FACES`): the low bit is the weight.
+    let bold = bold & 1;
     let slot = match (link, bold != 0) {
         (Link::Hebrew, false) => &FACES_HEBREW[sz],
         (Link::Hebrew, true) => &FACES_HEBREW_B[sz],
@@ -1402,11 +1444,8 @@ struct Runs {
 ///
 /// The ASCII shortcut is the reason an English library pays nothing at all for this feature: it
 /// returns before any coverage is loaded, so `appfont-cjk.ttf`'s cmap is never even opened.
-fn split_runs(s: &str) -> Option<Runs> {
-    split_runs_with(s, link_covers)
-}
-
-/// [`split_runs`] with the coverage oracle passed in — the pure half, so the host suite can drive
+///
+/// The coverage oracle is passed in ([`link_covers`], or a viewer's face's), so the host suite can drive
 /// it against the REAL shipped cmaps without a `TTF_Font`, a GL context or an install directory.
 /// The lazy file load is behind `link_covers`.
 fn split_runs_with(s: &str, covers: impl Fn(Link, u32) -> bool) -> Option<Runs> {
@@ -1436,6 +1475,9 @@ fn split_runs_with(s: &str, covers: impl Fn(Link, u32) -> bool) -> Option<Runs> 
         let prev = runs.at.get(..runs.n).and_then(|r| r.last()).map(|r| r.0);
         let link = match prev {
             Some(p) if matches!(cp, 0x200C | 0x200D) && p != Link::Base && covers(p, cp) => p,
+            // So does the space between two words the shaper draws: a run for every word and every
+            // space would use up the run slots in a long line (Hindi), and its rest would be boxes.
+            Some(p) if cp == 0x20 && p.shaped() && covers(p, cp) => p,
             // An accent on a base letter never comes from another face: the television's fallback
             // has many of them as characters of full width, drawn BESIDE the letter, and a line
             // with one on every letter would use up the run slots. Without a glyph of its own it
@@ -1612,7 +1654,7 @@ fn ttf_run_text(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn run_text_mono(link: Link, s: &str) -> std::borrow::Cow<'_, str> {
-    // Reads the table only if `split_runs` already loaded it: an emoji run exists only because
+    // Reads the table only if `split_runs_with` already loaded it: an emoji run exists only because
     // `link_covers` asked the emoji face about a codepoint.
     run_text(link, s, |cp| {
         COV[Link::Emoji as usize]
@@ -1645,7 +1687,7 @@ fn is_bidi_control(cp: u32) -> bool {
     matches!(cp, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF)
 }
 
-/// [`split_runs`] for a line FriBidi has analysed: the runs in VISUAL order. Pure, with the
+/// [`split_runs_with`] for a line FriBidi has analysed: the runs in VISUAL order. Pure, with the
 /// coverage oracle passed in, like [`split_runs_with`].
 ///
 /// A character's face is the chain's first covering link, with one exception: a character that
@@ -1752,7 +1794,7 @@ fn span_text<'a>(s: &'a str, sp: &Span, b: Option<&crate::rtl::Bidi>) -> std::bo
 /// How a string is laid out into runs. `None` is the untouched single-render path: every
 /// character drawable by the base face, no right-to-left text.
 enum Layout {
-    /// Left to right, split by face ([`split_runs`]).
+    /// Left to right, split by face ([`split_runs_with`]).
     Faces(Runs),
     /// A line with right-to-left text, in visual order ([`bidi_spans_with`]).
     Bidi(Vec<Span>, crate::rtl::Bidi),
@@ -1780,20 +1822,20 @@ impl Layout {
 /// THE layout decision, shared by the measure and the render so the width a label is laid out
 /// with is the width its texture has.
 ///
-/// ytnative: a string in the user's face is split by what that face has ([`UserFace::draws`]:
-/// nothing in it reads right to left).
+/// ytnative: a string in the user's face is split by what that face has ([`UserFace::link_covers`]).
 fn layout(s: &str, bold: c_int) -> Option<Layout> {
-    if let Some(user) = is_user_face(bold).then(user_face).flatten() {
-        let covers = |l, cp| if l == Link::Base { user.covers(cp) } else { link_covers(l, cp) };
-        return split_runs_with(s, covers).map(Layout::Faces);
-    }
+    let user = is_user_face(bold).then(user_face).flatten();
+    let covers = |l: Link, cp: u32| match &user {
+        Some(u) => u.link_covers(l, cp),
+        None => link_covers(l, cp),
+    };
     if let Some(b) = crate::rtl::bidi(s) {
-        let spans = bidi_spans_with(s, &b, link_covers);
+        let spans = bidi_spans_with(s, &b, covers);
         if !spans.is_empty() {
             return Some(Layout::Bidi(spans, b));
         }
     }
-    split_runs(s).map(Layout::Faces)
+    split_runs_with(s, covers).map(Layout::Faces)
 }
 
 /// The tracking a string is drawn with. Tracked text is drawn cluster by cluster in logical order,
@@ -3757,15 +3799,25 @@ mod tests {
         let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg");
         let user = UserFace::load(pkg.join("subfont-roboto.ttf"), pkg.join("subfont-roboto-regular.ttf")).unwrap();
         for s in ["Plain text", "\u{266A} H\u{0151}s\u{00F6}k \u{266A}\nnext line", "\u{0416}\u{0443}\u{043A}", "nice \u{1F600}"] {
-            assert!(user.draws(s), "{s}");
+            assert!(user.draws(s, || false), "{s}");
         }
         for s in ["\u{65E5}\u{672C}", "mixed \u{0633}\u{0644}\u{0627}\u{0645}", "\u{0939}\u{093F}", "\u{1D400}"] {
-            assert!(!user.draws(s), "{s}");
+            assert!(!user.draws(s, || true), "{s}");
         }
         assert!(UserFace::load(pkg.join("none.ttf"), pkg.join("subfont-roboto.ttf")).is_err());
         let others = |l, cp| if l == Link::Base { user.covers(cp) } else { l == Link::Cjk };
         let r = split_runs_with("\u{266A} \u{0151} \u{266A}", others).expect("notes of another face");
         assert_eq!(r.at[..r.n].iter().map(|x| x.0).collect::<Vec<_>>(), [Link::Cjk, Link::Base, Link::Cjk]);
+        // Arabic and Hindi in a font that has them: shaped, in as few runs as there can be.
+        let arabic = UserFace::load(pkg.join("appfont-arabic-bold.ttf"), pkg.join("appfont-arabic.ttf")).unwrap();
+        let word = "\u{0633}\u{0644}\u{0627}\u{0645}";
+        assert!(arabic.draws(word, || true) && !arabic.draws(word, || false));
+        assert!(arabic.link_covers(Link::Arabic, 0x0633) && !arabic.link_covers(Link::Base, 0x0633));
+        let hindi = UserFace::load(pkg.join("appfont-devanagari.ttf"), pkg.join("appfont-devanagari.ttf")).unwrap();
+        let line = ["\u{0939}\u{093F}"; 30].join(" ");
+        assert!(hindi.draws(&line, || true));
+        let r = split_runs_with(&line, |l, cp| if l == Link::Cjk || l == Link::Emoji { false } else { hindi.link_covers(l, cp) }).unwrap();
+        assert_eq!(r.at[..r.n], [(Link::Arabic, 0, line.len())]);
         for bold in [true, false] {
             assert!(is_user_face(user_face_bits(bold)) && (user_face_bits(bold) & 1 == 1) == bold);
         }

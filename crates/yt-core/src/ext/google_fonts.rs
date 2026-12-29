@@ -9,8 +9,11 @@ use std::time::Duration;
 const CSS_URL: &str = "https://fonts.googleapis.com/css";
 /// Every family's name, for a name typed in another way ("robotoslab").
 const LIST_URL: &str = "https://fonts.google.com/metadata/fonts";
-/// Without these the files have the basic Latin letters only; with them, all the font has.
-const SUBSETS: &str = "latin,latin-ext,cyrillic,cyrillic-ext,greek,greek-ext,vietnamese";
+/// Without these the files have the basic Latin letters only (#99: a font for Arabic came without
+/// its Arabic); with them, all the font has for the languages subtitles come in.
+const SUBSETS: &str = "latin,latin-ext,cyrillic,cyrillic-ext,greek,greek-ext,vietnamese,arabic,hebrew,\
+devanagari,bengali,gujarati,gurmukhi,kannada,malayalam,oriya,tamil,telugu,sinhala,thai,lao,khmer,myanmar,tibetan,\
+armenian,georgian,ethiopic,japanese,korean,chinese-simplified,chinese-traditional,chinese-hongkong";
 const FILES: &str = "https://fonts.gstatic.com/";
 /// The stylesheet names one TrueType file per cut for a browser it does not know, where a current
 /// one gets WOFF2 in pieces.
@@ -162,11 +165,11 @@ mod tests {
     #[ignore = "network"]
     fn live_fetch() {
         let http = crate::net::builder().build().unwrap();
-        for (typed, name) in [("lobster", "Lobster"), ("ibm plex sans", "IBM Plex Sans"), ("buda", "Buda")] {
+        for (typed, name) in [("lobster", "Lobster"), ("ibm plex sans", "IBM Plex Sans"), ("buda", "Buda"), ("cairo", "Cairo")] {
             let f = fetch(&http, typed).unwrap().unwrap();
             println!("{typed}: {} {} {}", f.name, f.regular.len(), f.bold.len());
             assert_eq!(f.name, name);
-            assert!(name == "Buda" || f.regular.len() > 150_000, "more than basic Latin");
+            assert!(name == "Buda" || f.regular.len() > if name == "Cairo" { 80_000 } else { 150_000 }, "more than basic Latin");
         }
         assert!(fetch(&http, "no such font at all").unwrap().is_none());
     }

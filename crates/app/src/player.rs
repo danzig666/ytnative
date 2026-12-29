@@ -246,6 +246,8 @@ const SEEK_LANDING_MS: u64 = 2000;
 /// The system player pausing on its own this close to the end (at 1x; more at higher speeds) has
 /// reached the end.
 const END_PAUSE_MS: u64 = 2000;
+/// See [`Status::silent_end`].
+const SILENT_END_MS: u32 = 4000;
 
 impl Status {
     /// The system player plays.
@@ -261,9 +263,26 @@ impl Status {
         if self.phase == Phase::Ended {
             return;
         }
+        self.phase = if self.at_end() && !self.pause_asked { Phase::Ended } else { Phase::Paused };
+    }
+
+    /// In the last moments of the video ([`END_PAUSE_MS`]).
+    pub fn at_end(&self) -> bool {
         let margin = (END_PAUSE_MS as f32 * self.rate.max(1.0)) as u64;
-        let at_end = !self.live && self.duration_ms > 0 && self.position_ms + margin >= self.duration_ms;
-        self.phase = if at_end && !self.pause_asked { Phase::Ended } else { Phase::Paused };
+        !self.live && self.duration_ms > 0 && self.position_ms + margin >= self.duration_ms
+    }
+
+    /// The end the player did not report as one (#41): it gave up in the video's last moments
+    /// (starting it again there would play it from the beginning), or its position has stood still
+    /// there for `still_ms` while it says it plays.
+    pub fn silent_end(&self, still_ms: u32) -> bool {
+        let limit = if self.buffering_since.is_some() { 3 * SILENT_END_MS } else { SILENT_END_MS };
+        self.at_end() && !self.start_seek_pending() && self.seek_hold.is_none()
+            && match self.phase {
+                Phase::Failed(_) => true,
+                Phase::Playing => still_ms >= limit,
+                _ => false,
+            }
     }
 
     /// A seek to `to_ms` starts: the position (the knob on the seek bar) shows the target at once
@@ -1693,6 +1712,15 @@ mod seek_hold_tests {
         assert_eq!(s.phase, Phase::Ended);
         s.report_playing();
         assert!(s.phase == Phase::Playing && !s.pause_asked);
+        // Stopping at the end without a word, or with an error, is the end too; not before it.
+        let mut s = Status { phase: Phase::Playing, position_ms: 599_000, duration_ms: 600_000, rate: 1.5, ..Default::default() };
+        assert!(s.silent_end(super::SILENT_END_MS) && !s.silent_end(super::SILENT_END_MS - 1));
+        s.phase = Phase::Paused;
+        assert!(!s.silent_end(60_000), "the viewer's pause");
+        s.phase = Phase::Failed("x".into());
+        assert!(s.silent_end(0));
+        s.position_ms = 590_000;
+        assert!(!s.silent_end(60_000));
         // A live stream has no end to reach.
         let mut s = Status { phase: Phase::Playing, live: true, position_ms: 599_900, duration_ms: 600_000, ..Default::default() };
         s.report_paused();

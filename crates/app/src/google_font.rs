@@ -17,9 +17,10 @@ static READY: Mutex<Option<(String, UserFace)>> = Mutex::new(None);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static FAILED_AT: AtomicU32 = AtomicU32::new(0);
 
+/// (Under "<slug>-<cut>.ttf", v0.2.108 kept files without Arabic and the like: not read any more.)
 fn files(name: &str) -> [PathBuf; 2] {
     let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    ["bold", "regular"].map(|cut| yt_core::fsutil::data_dir().join("google-font").join(format!("{slug}-{cut}.ttf")))
+    ["bold", "regular"].map(|cut| yt_core::fsutil::data_dir().join("google-font").join(format!("{slug}.{cut}.ttf")))
 }
 
 fn load(name: &str) -> anyhow::Result<UserFace> {

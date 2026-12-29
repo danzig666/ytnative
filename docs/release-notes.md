@@ -1,0 +1,2 @@
+- Fixed: a Google Font for subtitles now also draws Arabic, Hebrew, Hindi, Thai and other such scripts when the font has their letters. Before, those subtitles always stayed in the app's own font. Thanks @CaptechOmar for the report (#99)
+- Fixed: "When a video ends" also applies when the TV's player stops or fails in a video's last seconds without reporting the end. The video could stay on screen or start over. Thanks @StormPooper for the report (#41)

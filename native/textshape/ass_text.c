@@ -61,7 +61,7 @@ void hb_ot_font_set_funcs(hb_font_t *font) __attribute__((weak));
 uint32_t plx_ass_abi_version(void) { return PLX_ASS_ABI_VERSION; }
 /* Distinct font FILES whose HarfBuzz face is kept for the process (ytnative: four bundled faces
  * plus the television's script faces). */
-#define TEXT_FACE_FILES 32
+#define TEXT_FACE_FILES 128
 
 struct PlxText {
     FT_Face ft;

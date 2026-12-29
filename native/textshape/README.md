@@ -5,7 +5,7 @@ and FriBidi reordering for Arabic, Hebrew, the Indic scripts and the other compl
 television's SDL2_ttf cannot draw correctly.
 
 - `ass_text.c` is plx-native's `src/ass_text.c` (GPL-3.0-or-later, commit `31e6f24`), with the face
-  cache raised from 8 to 32 files and `plx_ass_abi_version` added; `ass.h` is the text half of its
+  cache raised from 8 to 128 files and `plx_ass_abi_version` added; `ass.h` is the text half of its
   `include/ass.h`.
 - Unlike upstream (which links a pinned FreeType/HarfBuzz/FriBidi statically), this library links
   the television's own `libfreetype.so.6`, `libharfbuzz.so.0` and `libfribidi.so.0`, through the
