@@ -93,6 +93,97 @@ fn nearest(cuts: &[Cut], weight: u32) -> &Cut {
     cuts.iter().min_by_key(|c| c.weight.abs_diff(weight)).expect("a family has a cut")
 }
 
+/// A family of the list, to choose from.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct Listed {
+    #[serde(rename = "family")]
+    pub name: String,
+    #[serde(default)]
+    subsets: Vec<String>,
+    /// Its place among all of them, the most used first.
+    #[serde(default)]
+    popularity: u32,
+}
+
+impl Listed {
+    /// It has the letters subtitles in `lang` need.
+    pub fn writes(&self, lang: &str) -> bool {
+        let need = subset_of(lang);
+        self.subsets.iter().any(|s| s == need)
+    }
+}
+
+/// The subset with the letters of a language (an ISO code, maybe with a region or script).
+fn subset_of(lang: &str) -> &'static str {
+    match lang.split(['-', '_']).next().unwrap_or("") {
+        "ru" | "uk" | "be" | "bg" | "sr" | "mk" => "cyrillic",
+        "kk" | "mn" => "cyrillic-ext",
+        "el" => "greek",
+        "vi" => "vietnamese",
+        "ar" | "fa" | "ur" => "arabic",
+        "he" | "iw" => "hebrew",
+        "hi" | "mr" => "devanagari",
+        "bn" => "bengali",
+        "pa" => "gurmukhi",
+        "ta" => "tamil",
+        "te" => "telugu",
+        "gu" => "gujarati",
+        "kn" => "kannada",
+        "ml" => "malayalam",
+        "th" => "thai",
+        "hy" => "armenian",
+        "ka" => "georgian",
+        "ja" => "japanese",
+        "ko" => "korean",
+        "zh" if matches!(lang, "zh-Hant" | "zh-TW" | "zh-HK") => "chinese-traditional",
+        "zh" => "chinese-simplified",
+        "hu" | "pl" | "cs" | "sk" | "sl" | "hr" | "bs" | "ro" | "tr" | "lt" | "lv" | "et" | "az" | "sq" | "eo" | "cy" | "mt" => "latin-ext",
+        _ => "latin",
+    }
+}
+
+/// Every family of Google Fonts that writes text, the most used first.
+pub fn list(http: &Client) -> Result<Vec<Listed>> {
+    parse_list(&http.get(LIST_URL).header("User-Agent", USER_AGENT).timeout(TIMEOUT).send()?.error_for_status()?.text()?)
+}
+
+fn parse_list(json: &str) -> Result<Vec<Listed>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct All {
+        family_metadata_list: Vec<Listed>,
+    }
+    let mut all: All = serde_json::from_str(&json[json.find('{').unwrap_or(0)..]).context("Google Fonts: no list")?;
+    // Bar codes, symbols and school writing on ruled lines are no subtitles.
+    all.family_metadata_list.retain(|f| !["Barcode", "Emoji", "Symbols", "Guides", "Math", "Linefont", "Wavefont"].iter().any(|w| f.name.contains(w)));
+    all.family_metadata_list.sort_by_key(|f| f.popularity);
+    Ok(all.family_metadata_list)
+}
+
+/// The families of `list` (the most used first) to offer for `typed`: those with the letters of
+/// `lang` before the others, then a name that starts with what is typed before one with a word
+/// that does, before one that has it anywhere. Nothing typed: only those with the letters.
+pub fn matching<'a>(list: &'a [Listed], typed: &str, lang: &str) -> Vec<&'a Listed> {
+    let want = plain(typed);
+    if want.is_empty() {
+        return list.iter().filter(|f| f.writes(lang)).collect();
+    }
+    let rank = |f: &Listed| {
+        let name = plain(&f.name);
+        let words: Vec<&str> = f.name.split(' ').collect();
+        if name.starts_with(&want) {
+            Some(0)
+        } else if (1..words.len()).any(|i| plain(&words[i..].concat()).starts_with(&want)) {
+            Some(1)
+        } else {
+            name.contains(&want).then_some(2)
+        }
+    };
+    let mut out: Vec<(bool, u8, &Listed)> = list.iter().filter_map(|f| rank(f).map(|r| (!f.writes(lang), r, f))).collect();
+    out.sort_by_key(|&(lacks, r, _)| (lacks, r));
+    out.into_iter().map(|(_, _, f)| f).collect()
+}
+
 fn file(http: &Client, url: &str) -> Result<Vec<u8>> {
     let r = http.get(url).header("User-Agent", USER_AGENT).timeout(TIMEOUT).send()?.error_for_status()?;
     let mut out = Vec::new();
@@ -159,6 +250,41 @@ mod tests {
         assert_eq!(find("lobst"), None, "two of them");
         assert_eq!(find("ibm").as_deref(), Some("IBM Plex Sans"));
         assert_eq!(title_case("atkinson HYPERLEGIBLE"), "Atkinson Hyperlegible");
+    }
+
+    #[test]
+    fn the_list_offers_the_fonts_that_can_write_the_language() {
+        let l = parse_list(
+            r#")]}'
+            {"axisRegistry":[],"familyMetadataList":[
+            {"family":"Open Sans","subsets":["menu","latin","latin-ext","hebrew"],"popularity":3},
+            {"family":"Noto Sans Arabic","subsets":["menu","latin","arabic"],"popularity":4},
+            {"family":"Sansita","subsets":["menu","latin"],"popularity":9},
+            {"family":"Libre Barcode 39","subsets":["menu","latin"],"popularity":1},
+            {"family":"Roboto","subsets":["menu","latin","latin-ext"],"popularity":2}]}"#,
+        )
+        .unwrap();
+        let names = |typed: &str, lang: &str| matching(&l, typed, lang).iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("", "en"), ["Roboto", "Open Sans", "Noto Sans Arabic", "Sansita"]);
+        assert_eq!(names("", "hu"), ["Roboto", "Open Sans"]);
+        assert_eq!(names(" ", "ar"), ["Noto Sans Arabic"]);
+        assert_eq!(names("sans", "en"), ["Sansita", "Open Sans", "Noto Sans Arabic"]);
+        assert_eq!(names("SANS", "ar"), ["Noto Sans Arabic", "Sansita", "Open Sans"], "the others after it");
+        assert_eq!(names("opensa", "en"), ["Open Sans"]);
+        assert!(names("xyz", "en").is_empty());
+        assert_eq!((subset_of("zh-Hant"), subset_of("pt-BR"), subset_of("sr-Latn")), ("chinese-traditional", "latin", "cyrillic"));
+        assert!(parse_list("<html>").is_err());
+    }
+
+    #[test]
+    #[ignore = "network"]
+    fn live_list() {
+        let l = list(&crate::net::builder().build().unwrap()).unwrap();
+        println!("{} families, {:?}", l.len(), l.iter().take(5).map(|f| &f.name).collect::<Vec<_>>());
+        assert!(l.len() > 1500);
+        for lang in ["en", "hu", "ru", "ar", "he", "hi", "th", "ja", "ko", "zh-Hans", "zh-Hant", "el", "vi", "ka", "hy"] {
+            assert!(!matching(&l, "", lang).is_empty(), "{lang}");
+        }
     }
 
     #[test]

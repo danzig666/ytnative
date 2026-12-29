@@ -5,7 +5,8 @@
 use plx_gfx::text::UserFace;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use yt_core::ext::google_fonts::Listed;
 
 /// After a font that could not be had; the viewer naming it again asks at once.
 const RETRY_MS: u32 = 10 * 60 * 1000;
@@ -51,6 +52,24 @@ pub fn install(name: &str, face: UserFace) {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+/// The fonts to choose from, once the keyboard asked for them; `Err`: they could not be had.
+static LIST: Mutex<Option<Result<Arc<Vec<Listed>>, ()>>> = Mutex::new(None);
+
+/// What there is of the list so far (`None`: still loading).
+pub fn list() -> Option<Result<Arc<Vec<Listed>>, ()>> {
+    LIST.lock().unwrap().clone()
+}
+
+/// Worker: loads the list, unless it is there.
+pub fn load_list() {
+    if matches!(list(), Some(Ok(_))) {
+        return;
+    }
+    *LIST.lock().unwrap() = None;
+    let r = yt_core::ext::google_fonts::list(&crate::player::ext().http).map(Arc::new).map_err(|e| crate::log(&format!("google font list: {e:#}")));
+    *LIST.lock().unwrap() = Some(r);
 }
 
 /// Main thread, every frame: the font follows the settings' `name`.

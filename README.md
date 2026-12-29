@@ -126,7 +126,7 @@ Everything SmartTube users expect, rebuilt for webOS:
   and films.
 - **Video details**: engine, codecs, resolution, bitrates, buffer and connection speed over the
   video.
-- Subtitles with size, colour, font (also any from Google Fonts, by name), bold, outline / shadow /
+- Subtitles with size, colour, font (also any from Google Fonts, from a list or by name), bold, outline / shadow /
   box styles and auto-translate.
 - Comments in a side panel (the video shrinks beside it) with replies, and **live chat** beside
   live streams, each message with the time it was sent. The Comments button shows the comment

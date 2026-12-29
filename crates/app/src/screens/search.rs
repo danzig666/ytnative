@@ -4,7 +4,8 @@
 //! The same keyboard types names ([`SearchScreen::name`]): a playlist on this TV is named with
 //! it; the Save key keeps the name and goes back. It also types the words looked for among the
 //! settings ([`NamePurpose::SettingsSearch`]): its Search key leaves them for the settings screen
-//! and goes back.
+//! and goes back. For a subtitle font ([`NamePurpose::GoogleFont`]) the fonts are listed beside the
+//! keys: the most used ones, then those that match what is typed; OK on one takes it.
 
 use crate::host::{LocalOp, NamePurpose, YtArg, YtFx, YtHost, YtMsg};
 use crate::store::FeedKey;
@@ -201,7 +202,32 @@ pub struct SearchScreen {
     query: String,
     recent: Vec<String>,
     sug: VList,
+    /// The fonts offered ([`SearchScreen::find_fonts`]).
+    fonts: Vec<FontRow>,
+    /// The list has been here ([`SearchScreen::fonts_arrive`]).
+    fonts_in: bool,
     state: State,
+}
+
+/// A row of the font list.
+#[derive(Debug, PartialEq)]
+struct FontRow {
+    /// The family; empty: none ("none").
+    name: String,
+    /// The subtitle language's letters are not in it.
+    lacks: bool,
+}
+
+/// The longest font list shown: beyond it, typing finds a font sooner than scrolling.
+const FONTS: usize = 300;
+
+/// The fonts to offer: with `typed` as the font in use (`now`) or nothing, the most used ones,
+/// after a row to go without; else those that match it.
+fn font_rows(list: &[yt_core::ext::google_fonts::Listed], typed: &str, now: &str, lang: &str) -> Vec<FontRow> {
+    let browse = typed.trim().is_empty() || typed == now;
+    let none = (browse && !now.is_empty()).then(|| FontRow { name: String::new(), lacks: false });
+    let found = yt_core::ext::google_fonts::matching(list, if browse { "" } else { typed }, lang);
+    none.into_iter().chain(found.into_iter().take(FONTS).map(|f| FontRow { name: f.name.clone(), lacks: !f.writes(lang) })).collect()
 }
 
 fn recent_searches() -> Vec<String> {
@@ -220,6 +246,8 @@ impl SearchScreen {
             query: String::new(),
             recent: recent_searches(),
             sug: VList { entry, group: G_SUG, base: SUG_BASE, rect: Rect::new(1000.0, 300.0, 820.0, 700.0), row_h: 70.0, text_size: 30, top: Default::default() },
+            fonts: Vec::new(),
+            fonts_in: false,
             state: State(String::new()),
         }
     }
@@ -259,6 +287,42 @@ impl SearchScreen {
     }
     fn kkey(&self, i: usize) -> FocusKey<u32> {
         FocusKey { entry: self.entry, elem: KEY_BASE + i as u32 }
+    }
+    /// The font in use, when the keyboard types a font's name.
+    fn font_now(&self) -> Option<&str> {
+        match &self.naming {
+            Some(NamePurpose::GoogleFont(n)) => Some(n),
+            _ => None,
+        }
+    }
+    /// The font list for what is typed.
+    fn find_fonts(&mut self, cx: &Cx<'_, YtHost>) {
+        if let (Some(now), Some(Ok(list))) = (self.font_now(), crate::google_font::list()) {
+            self.fonts = font_rows(&list, &self.query, now, &cx.views.store.settings.subtitle_language);
+            self.sug.top.set(0);
+        }
+    }
+    /// The list of fonts has arrived (seen by the first frame after it): the focus goes into it,
+    /// unless a name is being typed already.
+    fn fonts_arrive(&mut self, cx: &Cx<'_, YtHost>) {
+        if self.font_now().is_none() || self.fonts_in || !matches!(crate::google_font::list(), Some(Ok(_))) {
+            return;
+        }
+        self.fonts_in = true;
+        self.find_fonts(cx);
+        let untouched = self.font_now() == Some(&*self.query) && cx.focus.current.is_none_or(|k| k.elem == KEY_BASE);
+        if untouched && !self.fonts.is_empty() {
+            crate::textin::hide();
+            // On the font in use, not on the row that would take it away.
+            let now = self.font_now().unwrap_or_default();
+            let at = self.fonts.iter().position(|r| r.name == now).unwrap_or(0);
+            self.focus_req.set(Some(self.sug.elem(at)));
+            plx_machine::present::wake_from_worker(); // for the frame that moves it
+        }
+    }
+    /// How many rows are listed beside the keys.
+    fn listed(&self, cx: &Cx<'_, YtHost>) -> usize {
+        if self.font_now().is_some() { self.fonts.len() } else { self.suggestions(cx).len() }
     }
     /// Recent searches while nothing is typed, live suggestions after.
     fn suggestions<'a>(&'a self, cx: &'a Cx<'_, YtHost>) -> &'a [String] {
@@ -424,6 +488,15 @@ impl Machine<YtHost> for SearchScreen {
             ScreenEvent::Activate(e) if (KEY_BASE..SUG_BASE).contains(e) => {
                 if let Some(k) = self.keys().get((e - KEY_BASE) as usize).copied() {
                     self.press(k, cx.views.store.settings.search_history, fx);
+                    self.find_fonts(cx);
+                }
+                Handled::Yes
+            }
+            ScreenEvent::Activate(e) if *e >= SUG_BASE && self.font_now().is_some() => {
+                if let Some(f) = self.fonts.get((e - SUG_BASE) as usize) {
+                    crate::textin::hide();
+                    fx.push(Fx::App(YtFx::GoogleFont(f.name.clone())));
+                    fx.push(Fx::Nav(NavOp::Pop));
                 }
                 Handled::Yes
             }
@@ -455,12 +528,20 @@ impl Machine<YtHost> for SearchScreen {
                     TextEdit::Left => self.move_cursor(-1),
                     TextEdit::Right => self.move_cursor(1),
                 }
+                self.find_fonts(cx);
                 fx.invalidate(plx_machine::present::Provenance::Input);
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } if crate::textin::exclusive() && to.entry == self.entry && to.elem == KEY_BASE => {
-                crate::textin::show();
+                // (Not over the fonts about to be listed.)
+                if self.font_now().is_none() || self.fonts_in {
+                    crate::textin::show();
+                }
                 fx.invalidate(plx_machine::present::Provenance::Input);
+                Handled::Yes
+            }
+            ScreenEvent::Mount if self.font_now().is_some() => {
+                fx.push(Fx::App(YtFx::GoogleFontList));
                 Handled::Yes
             }
             ScreenEvent::Mount if crate::textin::exclusive() => {
@@ -497,7 +578,7 @@ impl Focusable<YtHost> for SearchScreen {
             len: n,
             elem: ElemKind::Control,
         });
-        let s = self.suggestions(cx).len();
+        let s = self.listed(cx);
         if s > 0 {
             out.push(self.sug.spec(s));
         }
@@ -506,7 +587,7 @@ impl Focusable<YtHost> for SearchScreen {
         Some(if *key >= SUG_BASE { G_SUG } else { G_KEYS })
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, YtHost>) -> Step<u32> {
-        let sugs = self.suggestions(cx).len();
+        let sugs = self.listed(cx);
         if key.elem >= SUG_BASE {
             if dir == Dir::Left {
                 return Step::Move(self.kkey((cols() - 1).min(self.keys().len() - 1)));
@@ -536,7 +617,7 @@ impl Focusable<YtHost> for SearchScreen {
     }
     fn place(&self, key: &u32, cx: &Cx<'_, YtHost>, _at: At) -> Option<Placed> {
         if *key >= SUG_BASE {
-            let n = self.suggestions(cx).len();
+            let n = self.listed(cx);
             return self.sug.place(*key, n, self.sug.focused(cx, n));
         }
         let i = key.checked_sub(KEY_BASE)? as usize;
@@ -554,7 +635,7 @@ impl Focusable<YtHost> for SearchScreen {
         if (KEY_BASE..SUG_BASE.min(KEY_BASE + 10_000)).contains(&want.elem) && (want.elem - KEY_BASE) as usize >= n {
             return self.kkey(n - 1);
         }
-        if want.elem >= SUG_BASE && self.sug.index(want.elem, self.suggestions(cx).len()).is_none() {
+        if want.elem >= SUG_BASE && self.sug.index(want.elem, self.listed(cx)).is_none() {
             return self.kkey((cols() - 1).min(n - 1));
         }
         if want.elem < KEY_BASE {
@@ -585,6 +666,7 @@ impl Screen<YtHost> for SearchScreen {
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, YtHost>) {
         let p = f.painter;
         let cx = f.cx;
+        self.fonts_arrive(cx);
         // Each key answers the pointer over half the gap around it too, so the keys tile the
         // keyboard with no gaps. A click types the key at once, as the button goes down: the Magic
         // Remote's pointer jiggles as it is pressed, and a press held until the button came up was
@@ -667,6 +749,34 @@ impl Screen<YtHost> for SearchScreen {
             let rows: Vec<Row> = sugs.iter().map(|s| Row::new(s.clone()).icon(ui::icon::Kind::Search).raw()).collect();
             self.sug.draw(p, f.measure, &rows, self.sug.focused(cx, sugs.len()));
             self.sug.stops(f, sugs.len());
+        } else if let Some(now) = self.font_now() {
+            let untyped = self.query.is_empty() || self.query == now;
+            if untyped && !self.fonts.is_empty() {
+                ui::text(p, "Popular fonts", 1000.0, 260.0, 26, ui::FAINT, ui::ALIGN_LEFT, false);
+            }
+            let rows: Vec<Row> = self
+                .fonts
+                .iter()
+                .map(|r| {
+                    let row = Row::new(if r.name.is_empty() { crate::i18n::tr("none") } else { &r.name }).raw().active(!r.name.is_empty() && r.name == now);
+                    if r.lacks { row.value(crate::i18n::tr("{}: not supported").replace("{}", &crate::i18n::language_name(&cx.views.store.settings.subtitle_language))) } else { row }
+                })
+                .collect();
+            self.sug.draw(p, f.measure, &rows, self.sug.focused(cx, rows.len()));
+            self.sug.stops(f, rows.len());
+            match crate::google_font::list() {
+                None => {
+                    ui::text(p, "Loading\u{2026}", 1000.0, 310.0, 28, ui::FAINT, ui::ALIGN_LEFT, false);
+                }
+                Some(Err(())) => {
+                    ui::text(p, "Couldn't load the font list", 1000.0, 310.0, 28, ui::FAINT, ui::ALIGN_LEFT, false);
+                }
+                Some(Ok(_)) if rows.is_empty() => {
+                    let none = crate::i18n::tr("There is no Google Font called \u{201C}{}\u{201D}").replace("{}", self.query.trim());
+                    ui::text_cut(p, f.measure, &none, 1000.0, 310.0, 820.0, 28, ui::FAINT, ui::ALIGN_LEFT, false);
+                }
+                _ => {}
+            }
         } else if self.naming.is_none() {
             ui::text(p, "Suggestions appear here as you type.", 1000.0, 310.0, 28, ui::FAINT, ui::ALIGN_LEFT, false);
         }
@@ -698,6 +808,18 @@ mod tests {
         for c in "socks5h://user@192.168.0.10:1080/".chars() {
             assert!(keys.contains(&K::Ch(c)), "{c}");
         }
+    }
+
+    #[test]
+    fn fonts_are_offered_by_use_then_by_name() {
+        let list: Vec<yt_core::ext::google_fonts::Listed> =
+            serde_json::from_str(r#"[{"family":"Roboto","subsets":["latin"]},{"family":"Cairo","subsets":["latin","arabic"]},{"family":"Carter One","subsets":["latin"]}]"#).unwrap();
+        let names = |typed: &str, now: &str, lang: &str| font_rows(&list, typed, now, lang).into_iter().map(|r| (r.name, r.lacks)).collect::<Vec<_>>();
+        let row = |n: &str, lacks| (n.to_string(), lacks);
+        assert_eq!(names("", "", "en"), [row("Roboto", false), row("Cairo", false), row("Carter One", false)]);
+        // The font in use, not typed over yet: the whole list, and a way out of it.
+        assert_eq!(names("Cairo", "Cairo", "ar"), [row("", false), row("Cairo", false)]);
+        assert_eq!(names("Ca", "Cairo", "ar"), [row("Cairo", false), row("Carter One", true)]);
     }
 
     #[test]

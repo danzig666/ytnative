@@ -338,6 +338,8 @@ pub enum YtFx {
     EditSettings(Box<dyn FnOnce(&mut Settings) + Send>),
     /// The subtitles in the Google Fonts family of this name, downloaded first ("": in none).
     GoogleFont(String),
+    /// The list of Google Fonts (`google_font::list`), for the keyboard typing one's name.
+    GoogleFontList,
     /// The video now selected in Subscriptions, remembered for its next load (#38).
     SubsPosition(String),
     /// Mark (`true`) or unmark videos as watched on this TV.
@@ -477,6 +479,7 @@ type Job = Box<dyn FnOnce(&Mutex<Option<yt_core::session::Session>>) -> Work + S
 
 /// Results workers post back to the main thread.
 enum Work {
+    GoogleFontList,
     /// The Google font named (first), as Google spells it; `None`: there is none.
     GoogleFont(String, Result<Option<(String, plx_gfx::text::UserFace)>, String>),
     /// `restored`: the action wrote the app's files from a backup (or tried to).
@@ -2234,6 +2237,7 @@ impl AppRig {
                         out.push((addr, YtMsg::Suggestions));
                     }
                 }
+                Work::GoogleFontList => out.push((addr, YtMsg::Acted)),
                 Work::GoogleFont(typed, r) => {
                     let msg = match r {
                         Ok(Some((name, face))) => {
@@ -4185,6 +4189,10 @@ impl Rig<YtHost> for AppRig {
                 self.store.toast(msg, self.now_ms);
                 _out.invalidate(plx_machine::present::Provenance::Input);
             }
+            YtFx::GoogleFontList => self.spawn(from, "google font list", |_| {
+                crate::google_font::load_list();
+                Work::GoogleFontList
+            }),
             YtFx::GoogleFont(name) if name.is_empty() => {
                 self.store.settings.set_google_font("");
                 self.save_settings();
