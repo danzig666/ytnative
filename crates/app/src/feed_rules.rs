@@ -3,6 +3,26 @@
 
 use std::time::Duration;
 
+/// webOS 3 and 4 (ACB): the pipeline's `sourceInfo` declaring HDR10 for a PQ picture. VP9 carries
+/// its colours in the container only, so the pipeline says "none" and the TV would stay in SDR.
+/// As plx-native's `vp9_hdr` (measured on webOS 4; #7 on 3.9). None: leave it as it is.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn hdr10_source_info(envelope: &str, color: &yt_core::demux::Color) -> Option<String> {
+    if color.transfer != 16 {
+        return None;
+    }
+    let mut v: serde_json::Value = serde_json::from_str(envelope).ok()?;
+    let video = v.get_mut("video")?.as_object_mut()?;
+    // The TV's own HDR declaration is never overridden.
+    if video.get("hdrType").and_then(|t| t.as_str()).is_some_and(|t| t != "none") {
+        return None;
+    }
+    video.insert("hdrType".into(), "HDR10".into());
+    video.insert("mediaVui".into(), serde_json::json!({ "transferCharacteristics": color.transfer, "colorPrimaries": color.primaries, "matrixCoeffs": color.matrix }));
+    video.remove("mediaSei");
+    Some(v.to_string())
+}
+
 /// Buffer this much video and audio (paused) before Play, after a Load or a seek.
 pub const PRIME_NS: i64 = 700_000_000;
 pub const PRIME_AUDIO_NS: i64 = 300_000_000;
@@ -219,6 +239,19 @@ mod stall_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pq_picture_is_declared_hdr10() {
+        let env = r#"{"context":"_x","content":"movie","video":{"frameRate":0,"width":3840,"height":2160,"hdrType":"none"}}"#;
+        let color = |transfer| yt_core::demux::Color { primaries: 9, transfer, matrix: 9, full_range: false };
+        let v: serde_json::Value = serde_json::from_str(&hdr10_source_info(env, &color(16)).unwrap()).unwrap();
+        assert_eq!((v["video"]["hdrType"].as_str(), v["video"]["mediaVui"]["transferCharacteristics"].as_i64()), (Some("HDR10"), Some(16)));
+        assert_eq!((v["context"].as_str(), v["video"]["width"].as_i64()), (Some("_x"), Some(3840)));
+        // SDR and HLG are left alone, as are the TV's own declaration and anything unknown.
+        assert!(hdr10_source_info(env, &color(1)).is_none() && hdr10_source_info(env, &color(18)).is_none());
+        assert!(hdr10_source_info(&env.replace("none", "HDR10"), &color(16)).is_none());
+        assert!(hdr10_source_info("no json", &color(16)).is_none() && hdr10_source_info("{}", &color(16)).is_none());
+    }
 
     const MS: i64 = 1_000_000;
 

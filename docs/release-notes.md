@@ -1,0 +1,3 @@
+- **Fixed: on webOS 3 TVs, such as the 2017 OLEDs, VP9 videos (everything above 1080p) played with a broken picture and no sound.** Thanks @jantyc777-star for the report, the fix and testing it on the TV (#7)
+- New: HDR10 videos play in HDR on webOS 3 and 4 when HDR is on in the settings. HLG videos still play in SDR there. Thanks @jantyc777-star (#7)
+- Fixed: a black screen with HDR videos on webOS 3 and 4 TVs that don't tell the app which video formats they can decode. Thanks @jantyc777-star (#7)

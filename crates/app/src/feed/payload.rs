@@ -7,8 +7,8 @@
 //!   decoder against the DECLARED ceiling; H.264 declared at 3840x2160@60 is refused with
 //!   `type=18 num=601 Resource Allocation Error`. So H.264 declares 1920x1080 when the stream fits
 //!   FHD (≤ 1920x1088), and its frame-rate class (24/25/30/50/60): a 24p stream declared @60 was
-//!   presented at 13 fps on webOS 4.10. VP9/AV1 keep 3840x2160@60 (HEVC's verified rule; not
-//!   measured for these codecs).
+//!   presented at 13 fps on webOS 4.10. VP9/AV1 keep 3840x2160@60 (HEVC's verified rule), except
+//!   on webOS 3 (`Spec::webos3`), where VP9 follows H.264's: reported to play that way on a B7 (#7).
 //! - Opus needs `contents.opusInfo {channels, sampleRate:48, streamHeader: base64(OpusHead)}`.
 //! - `option.windowId` (webOS 5+ exported window) is the whole video-plane binding.
 
@@ -50,6 +50,8 @@ pub struct Spec {
     /// Load for client-side trick play (speed changes in place). Not for live streams, which
     /// keep the live transmission.
     pub trick_play: bool,
+    /// webOS 3: VP9 declares its own size and rate class, as H.264 does.
+    pub webos3: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,14 +99,15 @@ pub fn fps_rational(fps: f64) -> Option<(i64, i64)> {
 }
 
 /// The declared sink envelope (see the module doc).
-pub fn sink_envelope(video: VideoDecl, width: u32, height: u32, fps: f64) -> Envelope {
+pub fn sink_envelope(video: VideoDecl, width: u32, height: u32, fps: f64, webos3: bool) -> Envelope {
+    let own = video == VideoDecl::H264 || (webos3 && video == VideoDecl::Vp9);
     let fits_fhd = width > 0 && height > 0 && width <= 1920 && height <= 1088;
-    let mut env = if video == VideoDecl::H264 && fits_fhd {
+    let mut env = if own && fits_fhd {
         Envelope { w: 1920, h: 1080, fps: 60 }
     } else {
         Envelope { w: 3840, h: 2160, fps: 60 }
     };
-    if video == VideoDecl::H264 && fps > 0.0 && fps.is_finite() {
+    if own && fps > 0.0 && fps.is_finite() {
         env.fps = fps_class(fps).min(60);
     }
     env
@@ -138,7 +141,7 @@ fn json_escape(s: &str) -> String {
 
 /// The complete Load payload.
 pub fn build(spec: &Spec) -> String {
-    let env = sink_envelope(spec.video, spec.width, spec.height, spec.fps);
+    let env = sink_envelope(spec.video, spec.width, spec.height, spec.fps, spec.webos3);
     let mut p = TEMPLATE.replace(r#""video":"H264""#, &format!(r#""video":"{}""#, spec.video.name()));
     if spec.trick_play {
         // Client-side trick play, as LG's own YouTube app loads its pipeline (found by the
@@ -187,7 +190,7 @@ mod tests {
     use super::*;
 
     fn spec(video: VideoDecl, w: u32, h: u32, fps: f64, audio: Option<AudioDecl>) -> Spec {
-        Spec { app_id: "com.example.yt".into(), window_id: Some("_Window_Id_3".into()), video, width: w, height: h, fps, audio, trick_play: false }
+        Spec { app_id: "com.example.yt".into(), window_id: Some("_Window_Id_3".into()), video, width: w, height: h, fps, audio, trick_play: false, webos3: false }
     }
 
     #[test]
@@ -203,9 +206,9 @@ mod tests {
         let p = build(&spec(VideoDecl::H264, 1280, 720, 30.0, Some(AudioDecl::Aac)));
         assert!(p.contains(r#""maxWidth":1920,"maxHeight":1080,"maxFrameRate":30"#), "{p}");
         // Coded 1088 still fits FHD.
-        assert_eq!(sink_envelope(VideoDecl::H264, 1920, 1088, 24.0), Envelope { w: 1920, h: 1080, fps: 24 });
+        assert_eq!(sink_envelope(VideoDecl::H264, 1920, 1088, 24.0, false), Envelope { w: 1920, h: 1080, fps: 24 });
         // Larger than FHD (never chosen by the selector, but declared truthfully).
-        assert_eq!(sink_envelope(VideoDecl::H264, 2560, 1440, 30.0), Envelope { w: 3840, h: 2160, fps: 30 });
+        assert_eq!(sink_envelope(VideoDecl::H264, 2560, 1440, 30.0, false), Envelope { w: 3840, h: 2160, fps: 30 });
     }
 
     #[test]
@@ -217,6 +220,13 @@ mod tests {
         assert!(p.contains(&format!(r#""provider":"ytnative","opusInfo":{{"channels":2,"sampleRate":48,"streamHeader":"{}"}}"#, base64(&head))), "{p}");
         let p = build(&spec(VideoDecl::Av1, 1920, 1080, 24.0, Some(AudioDecl::Aac)));
         assert!(p.contains(r#""video":"AV1""#) && p.contains(r#""maxWidth":3840"#), "{p}");
+    }
+
+    #[test]
+    fn webos_3_vp9_declares_its_own_size_and_rate() {
+        assert_eq!(sink_envelope(VideoDecl::Vp9, 1920, 1080, 50.0, true), Envelope { w: 1920, h: 1080, fps: 50 });
+        assert_eq!(sink_envelope(VideoDecl::Vp9, 3840, 2160, 29.97, true), Envelope { w: 3840, h: 2160, fps: 30 });
+        assert_eq!(sink_envelope(VideoDecl::Vp9, 1920, 1080, 50.0, false), Envelope { w: 3840, h: 2160, fps: 60 });
     }
 
     #[test]

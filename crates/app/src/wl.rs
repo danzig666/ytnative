@@ -225,8 +225,13 @@ fn nothing() {}
 fn system_locale() -> plx_platform::tv::LocaleReply {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let r = crate::ls2::Luna::wide(plx_base::paths::app_id())
-            .map(|l| l.call("luna://com.webos.settingsservice/getSystemSettings", r#"{"keys":["localeInfo"]}"#));
+        let ask = |l: &crate::ls2::Luna| l.call("luna://com.webos.settingsservice/getSystemSettings", r#"{"keys":["localeInfo"]}"#);
+        let mut r = crate::ls2::Luna::wide(plx_base::paths::app_id()).map(ask);
+        // webOS 3.9 refuses that name (#7): asked again without one, as PlxNative asks.
+        if !r.as_ref().is_ok_and(|s| s.contains("\"localeInfo\"")) {
+            crate::log(&format!("locale: refused: {}", r.as_ref().unwrap_or_else(|e| e).chars().take(160).collect::<String>()));
+            r = crate::ls2::Luna::anonymous().map(ask).or(r);
+        }
         let _ = tx.send(r);
     });
     match rx.recv_timeout(std::time::Duration::from_millis(800)) {

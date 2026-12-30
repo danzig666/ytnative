@@ -120,9 +120,10 @@ impl FeedPlayer {
                     false => prefs.max_height,
                 },
                 codec: prefs.codec,
-                // webOS 4: a VP9 PQ stream stays SDR without plx's sourceInfo hdrType rewrite
-                // before setMediaVideoData (not ported; docs/feed-engine.md).
-                allow_hdr: prefs.allow_hdr && !crate::vplane::feed(),
+                allow_hdr: prefs.allow_hdr,
+                // webOS 3 and 4: only HDR10 is declared to the plane (`feed_rules::hdr10_source_info`).
+                allow_hlg: !crate::vplane::feed(),
+                prefer_aac: crate::device::webos3(),
                 allow_av1: crate::device::av1_decoder(),
                 need_url: matches!(prefs.transport, Transport::Direct),
                 // The same track engine A's manifest would play (#31).
@@ -314,11 +315,16 @@ impl FeedPlayer {
             }
             return;
         }
+        let color = link.color.clone();
         drop(link);
         let a = self.acb.as_mut().unwrap();
         let frames = ev.frames.load(Relaxed);
         if !a.streaming && !a.refused && frames >= ACB_FRAMES {
-            let Some(si) = ev.source_info.lock().unwrap().clone() else { return };
+            let Some(mut si) = ev.source_info.lock().unwrap().clone() else { return };
+            if let Some(hdr) = color.and_then(|c| crate::feed_rules::hdr10_source_info(si.to_str().ok()?, &c)).and_then(|s| std::ffi::CString::new(s).ok()) {
+                crate::log("feed: acb sourceInfo hdrType none -> HDR10");
+                si = hdr;
+            }
             let rv = crate::vplane::video_data(&si);
             crate::log(&format!("feed: acb setMediaVideoData rv={rv} frames={frames}"));
             if rv == -1 {

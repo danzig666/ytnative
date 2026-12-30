@@ -3,7 +3,7 @@
 //! Rules (webOS findings, see `docs/feed-engine.md`): YouTube's > 1080p formats are VP9/AV1 only
 //! in practice, and webOS 10 refuses H.264 declared at 4K, so H.264 is only ever chosen up to
 //! 1080p; above that VP9 or AV1. Audio: Opus (251) next to VP9/AV1, AAC (140) next to H.264,
-//! each falling back to the other.
+//! each falling back to the other; AAC first for every codec on webOS 3 (`prefer_aac`).
 
 use crate::sabr::formats::{audio_codec, best_audio_of_track, video_codec, AudioCodec, VideoCodec};
 use serde_json::Value;
@@ -15,8 +15,13 @@ pub struct Request {
     pub codec: VideoCodec,
     /// Consider HDR (PQ/HLG) formats, and prefer them at equal height.
     pub allow_hdr: bool,
+    /// With `allow_hdr`: HLG formats too. False on the webOS 3 and 4 sets, whose VP9 is only
+    /// told to be HDR10.
+    pub allow_hlg: bool,
     /// False on a TV with no AV1 decoder (the webOS 4 sets): AV1 formats are never chosen.
     pub allow_av1: bool,
+    /// AAC next to VP9 and AV1 too: webOS 3 plays no Opus here, and its picture stalls with it (#7).
+    pub prefer_aac: bool,
     /// Only formats with a direct `url` (ranged mode); false for SABR.
     pub need_url: bool,
     /// The audio track to play (`audioTrack.id`); `None`: the default (original) one.
@@ -45,8 +50,13 @@ fn n(f: &Value, k: &str) -> u64 {
 }
 
 pub fn is_hdr(f: &Value) -> bool {
-    f["colorInfo"]["transferCharacteristics"].as_str().is_some_and(|t| t.contains("2084") || t.contains("HLG"))
+    f["colorInfo"]["transferCharacteristics"].as_str().is_some_and(|t| t.contains("2084"))
+        || is_hlg(f)
         || f["qualityLabel"].as_str().is_some_and(|q| q.contains("HDR"))
+}
+
+pub fn is_hlg(f: &Value) -> bool {
+    f["colorInfo"]["transferCharacteristics"].as_str().is_some_and(|t| t.contains("HLG") || t.contains("B67"))
 }
 
 /// Highest cap a codec may be chosen at.
@@ -64,6 +74,7 @@ fn best_of(adaptive: &[Value], codec: VideoCodec, r: &Request) -> Option<Value> 
         .filter(|f| video_codec(f) == Some(codec))
         .filter(|f| !r.need_url || f["url"].is_string())
         .filter(|f| r.allow_hdr || !is_hdr(f))
+        .filter(|f| r.allow_hlg || !is_hlg(f))
         // The short side is the rung (a vertical 1080p video is 1080x1920).
         .filter(|f| crate::mpd::rung(f) <= cap)
         .max_by_key(|f| (crate::mpd::rung(f), n(f, "fps"), r.allow_hdr && is_hdr(f), n(f, "bitrate")))
@@ -106,6 +117,7 @@ pub fn choose(adaptive: &[Value], r: Request) -> Option<Choice> {
     }
     let (_, video, vc) = best?;
     let prefs = match vc {
+        _ if r.prefer_aac => [AudioCodec::Aac, AudioCodec::Opus],
         VideoCodec::H264 => [AudioCodec::Aac, AudioCodec::Opus],
         _ => [AudioCodec::Opus, AudioCodec::Aac],
     };
@@ -137,7 +149,7 @@ mod tests {
     }
 
     fn req(max_height: u32, codec: VideoCodec) -> Request {
-        Request { max_height, codec, allow_hdr: false, allow_av1: true, need_url: true, audio_track: None }
+        Request { max_height, codec, allow_hdr: false, allow_hlg: true, allow_av1: true, prefer_aac: false, need_url: true, audio_track: None }
     }
 
     #[test]
@@ -187,6 +199,27 @@ mod tests {
         let mut r = req(2160, VideoCodec::Av1);
         r.allow_av1 = false;
         assert_eq!(choose(&f, r).unwrap().video_itag(), 315);
+    }
+
+    #[test]
+    fn webos_3_takes_aac_and_no_hlg() {
+        let mut r = req(2160, VideoCodec::Vp9);
+        r.prefer_aac = true;
+        let c = choose(&fmts(), r.clone()).unwrap();
+        assert_eq!((c.video_itag(), c.audio_itag()), (315, Some(140)));
+        // Without an AAC format Opus is still better than silence.
+        let no_aac: Vec<Value> = fmts().into_iter().filter(|f| f["itag"] != 140).collect();
+        assert_eq!(choose(&no_aac, r.clone()).unwrap().audio_itag(), Some(251));
+        // An HLG video plays its SDR format, an HDR10 one its HDR format.
+        (r.allow_hdr, r.allow_hlg) = (true, false);
+        assert_eq!(choose(&fmts(), r.clone()).unwrap().video_itag(), 337);
+        let mut hlg = fmts();
+        for f in hlg.iter_mut().filter(|f| f["itag"] == 337) {
+            f["colorInfo"]["transferCharacteristics"] = "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67".into();
+        }
+        assert_eq!(choose(&hlg, r.clone()).unwrap().video_itag(), 315);
+        r.allow_hlg = true;
+        assert_eq!(choose(&hlg, r).unwrap().video_itag(), 337);
     }
 
     #[test]

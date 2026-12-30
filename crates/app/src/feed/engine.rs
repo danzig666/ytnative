@@ -122,6 +122,8 @@ pub struct PlaneLink {
     /// stricter than plx-native, which binds at loadCompleted (before Play on its prime path), so
     /// a reload while paused stays black until the resume.
     pub played: u32,
+    /// The video's colours: a PQ picture is declared HDR10 to the plane.
+    pub color: Option<yt_core::demux::Color>,
     /// Epoch the main thread bound the plane to (0: none).
     pub bound: u32,
 }
@@ -495,7 +497,15 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
         fps,
         audio: adecl,
         trick_play: false,
+        webos3: crate::device::webos3(),
     };
+    // A container without colours: what YouTube says about the format.
+    let color = vt.color.clone().filter(|c| c.transfer > 2).or_else(|| {
+        let pq = plan.video_fmt["colorInfo"]["transferCharacteristics"].as_str().is_some_and(|t| t.contains("2084"));
+        pq.then_some(yt_core::demux::Color { primaries: 9, transfer: 16, matrix: 9, full_range: false })
+    });
+    let acb_pq = plan.window_id.is_none() && color.as_ref().is_some_and(|c| c.transfer == 16);
+    sh.plane.lock().unwrap().color = color;
     let plain_payload = payload::build(&spec);
     // The pipeline a speed change reloads into (4K; any video on webOS 4), until it failed once.
     let mut trick_payload = trick_play_here(live, vt.height).then(|| payload::build(&payload::Spec { trick_play: true, ..spec.clone() }));
@@ -511,7 +521,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
     // A reload asked for by this loop itself (the trick-play fallback), taken as a seek.
     let mut self_seek: Option<u64> = None;
     crate::log(&format!("feed: speed in place {}", if trick_payload.is_some() { "possible" } else { "not possible" }));
-    let env = payload::sink_envelope(vdecl, vt.width, vt.height, fps);
+    let env = payload::sink_envelope(vdecl, vt.width, vt.height, fps, spec.webos3);
     crate::log(&format!(
         "feed: Load {} {}x{}@{fps:.3} (declared {}x{}@{}) audio={:?} hdr={:?} window={}",
         vdecl.name(),
@@ -847,6 +857,8 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
         }
         if let Some(h) = pipe.ev.hdr.lock().unwrap().take() {
             crate::log(&format!("feed: pipeline hdrType={h}"));
+            // The plane is told HDR10 (`FeedPlayer::acb_tick`) where the pipeline doesn't know.
+            let h = if acb_pq && h == "none" { "HDR10".to_string() } else { h };
             sh.status.lock().unwrap().hdr = h;
             wake();
         }

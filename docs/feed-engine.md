@@ -74,7 +74,9 @@ H.264 above 1080p worth having). Candidates in order: the requested codec, then 
 (> 1080p requested) or H.264, VP9, AV1 (≤ 1080p). The highest height wins; at equal height the
 earlier codec; within a codec, fps then bitrate. HDR formats only with `allow_hdr` (then preferred
 at equal height). Audio: Opus (251) with VP9/AV1, AAC (140) with H.264, each falling back to the
-other. `need_url` (ranged mode) skips formats without a direct URL.
+other; on webOS 3 AAC always comes first (Opus gave no sound and a stalled picture there, #7). On
+webOS 3 and 4 HLG formats are left out and a PQ one is declared HDR10 to the ACB plane
+(`feed_rules::hdr10_source_info`). `need_url` (ranged mode) skips formats without a direct URL.
 
 ## Load payload
 
@@ -87,8 +89,8 @@ plx-native's `PAYLOAD_AV` template, codecs and envelope spliced in (`payload::bu
 - Sink envelope `adaptiveStreaming.maxWidth/maxHeight/maxFrameRate`: H.264 that fits FHD
   (≤ 1920x1088) declares **1920x1080** and its **rate class** (24/25/30/50/60; plx measured 601
   "Resource Allocation Error" for H.264 at 4K60 on webOS 10.3.1, and 13 fps presentation for 24p
-  declared @60 on webOS 4.10). VP9/AV1 declare 3840x2160@60 (HEVC's verified rule, unmeasured for
-  these codecs).
+  declared @60 on webOS 4.10). VP9/AV1 declare 3840x2160@60 (HEVC's verified rule), except VP9 on
+  webOS 3, which follows H.264's rule (#7, a B7 with webOS 3.9.3).
 - Opus: `contents.opusInfo {channels, sampleRate: 48, streamHeader: base64(OpusHead)}` with the
   container's real OpusHead (WebM CodecPrivate / MP4 `dOps` converted).
 - `option.windowId` = the SDL exported window id (webOS 5+ binding).

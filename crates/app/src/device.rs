@@ -73,17 +73,29 @@ pub fn lists_decoder(json: &str, name: &str) -> Option<bool> {
     decoders(&v, name).map(|d| !d.is_empty())
 }
 
-/// False only when the TV's decoder list is readable and names no AV1 (the webOS 4 sets: the C9's
-/// lists H.264, HEVC and VP9): engine B then never picks an AV1 format. Read once.
+/// webOS 3 (or older): engine B plays VP9 there with AAC and its own size declared (#7).
+#[cfg(not(windows))]
+pub fn webos3() -> bool {
+    (1..=3).contains(&plx_platform::tv::device::info().major)
+}
+
+/// Whether engine B may pick AV1 formats: what the decoder list says, and without a readable one
+/// (webOS 3.9's sandbox hides it, #7) not on webOS 4 or older, whose sets have no AV1 decoder.
+pub fn may_have_av1(listed: Option<bool>, webos_major: u32) -> bool {
+    listed.unwrap_or(!(1..=4).contains(&webos_major))
+}
+
+/// [`may_have_av1`] on this TV (the C9's list names H.264, HEVC and VP9). Read once.
 #[cfg(not(windows))]
 pub fn av1_decoder() -> bool {
     static AV1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AV1.get_or_init(|| {
         let listed = std::fs::read_to_string(CODEC_FILE).ok().and_then(|s| lists_decoder(&s, "AV1"));
-        if listed == Some(false) {
-            crate::log("device: no AV1 decoder in the media server's list; AV1 formats are never chosen");
+        let av1 = may_have_av1(listed, plx_platform::tv::device::info().major);
+        if !av1 {
+            crate::log(&format!("device: no AV1 decoder (listed: {listed:?}); AV1 formats are never chosen"));
         }
-        listed.unwrap_or(true)
+        av1
     })
 }
 
@@ -187,6 +199,9 @@ mod tests {
         let c9 = r#"{"videoCodecs":[{"name":"H.264","maxHeight":2304,"maxFrameRate":60},{"name":"VP9","maxHeight":2304,"maxFrameRate":60}]}"#;
         assert_eq!(lists_decoder(c9, "AV1"), Some(false));
         assert_eq!(lists_decoder("not json", "AV1"), None);
+        // No list to read: webOS 5 may have one, webOS 3 and 4 don't. The list decides when there is one.
+        assert_eq!([0, 3, 4, 5, 10].map(|m| may_have_av1(None, m)), [true, false, false, true, true]);
+        assert!(may_have_av1(Some(true), 4) && !may_have_av1(Some(false), 10));
     }
 
     #[test]

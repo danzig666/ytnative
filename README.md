@@ -61,7 +61,7 @@ Root is not required.
 
 - An LG TV with webOS 4 or newer. Tested on an LG C3 (OLED65C3, webOS 23 / 10.2.2), where it is developed,
   an LG BX (OLED55BX, webOS 5.5) and an LG C9 (OLED65C9, webOS 4.10.2; thanks to
-  [2esq](https://github.com/2esq)). On webOS 4 video plays through the 4K engine only: no HDR yet, the
+  [2esq](https://github.com/2esq)). On webOS 3 and 4 video plays through the 4K engine only: HDR10 but no HLG, the
   picture stays full screen beside the comments, and speeds other than normal are not available.
   webOS 3 is not officially supported, but videos play on an LG HU80KS projector with webOS 3.7
   (from version 0.2.79; thanks to [chrisbrummel](https://github.com/chrisbrummel)), and a TV with
