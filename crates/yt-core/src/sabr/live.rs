@@ -586,3 +586,80 @@ fn live_dubbed_track() {
     println!("{track}: {n} audio segments, {} bytes; xtags {:?}", s.stats.bytes, s.audio_format().unwrap().id.xtags);
     assert!(n > 0);
 }
+
+/// Live streams: from the newest segment and from an hour back, 30 s each. The segments must follow
+/// each other without a gap or a repeat. `SABR_LIVE=<id>,<id>` names the streams (live now; all are
+/// tried at the same time).
+#[test]
+#[ignore]
+fn live_streams() {
+    let http = http();
+    let cfg = bootstrap::fetch(&http).unwrap();
+    let api = Api { http: &http, cfg: &cfg };
+    let ids = std::env::var("SABR_LIVE").expect("SABR_LIVE=<id>,<id>");
+    let one = |id: &str, back_ms: i64, log: &mut Vec<String>| -> Result<()> {
+            let pr = api.player(Client::VisionOs, id, None)?;
+            if pr["videoDetails"]["isLive"] != true {
+                bail!("not live: {} {}", pr["playabilityStatus"]["status"], pr["playabilityStatus"]["reason"]);
+            }
+            let adaptive = pr["streamingData"]["adaptiveFormats"].as_array().context("no formats")?;
+            let itag = |f: Option<&Value>| f.and_then(|f| f["itag"].as_i64()).map(|i| i as i32);
+            let (v, a) = (itag(best_video(adaptive, VideoCodec::H264, 720)), itag(best_audio(adaptive, AudioCodec::Aac)));
+            let client = ClientInfo::from_innertube(&Client::VisionOs.context(&cfg).0).unwrap();
+            let mut s = SabrStream::from_player_response(http.clone(), &pr, client, Client::VisionOs.user_agent(), v, a)?;
+            log.push(format!("LIVE {id} back {back_ms}: itags {v:?} {a:?}, segments of {:?} ms, latency {}", s.cfg.live_segment_ms, pr["videoDetails"]["latencyClass"]));
+            s.seek_live();
+            let mut seqs: [Vec<(i64, i64)>; 2] = Default::default();
+            let (t0, mut back) = (Instant::now(), back_ms);
+            let mut first = None;
+            while t0.elapsed().as_secs() < 30 {
+                let before = s.stats.clone();
+                let segs = match s.poll_segments() {
+                    // YouTube's wall, met by videos too (`live_how_far`): what came before it counts.
+                    Err(e) if e.downcast_ref::<SabrFailure>().is_some_and(SabrFailure::is_final) => {
+                        log.push(format!("  WALL after {:?}, {} s of media", t0.elapsed(), (s.buffered_until(Track::Audio).unwrap_or(0) - seqs[1].first().map_or(0, |q| q.1)) / 1000));
+                        break;
+                    }
+                    r => r?,
+                };
+                for x in segs.iter().filter(|x| !x.is_init) {
+                    first.get_or_insert(t0.elapsed());
+                    seqs[(x.track == Track::Audio) as usize].push((x.sequence, x.start_ms));
+                }
+                log.push(format!(
+                    "  {:>5} ms: +{} segments, {} requests, {} ahead, head {:?}, behind {:?}, moved {:?}, wait {}",
+                    t0.elapsed().as_millis(), segs.len(), s.stats.requests - before.requests, s.stats.prefetched - before.prefetched,
+                    s.live_head().and_then(|h| h.head_sequence), s.behind_head(), s.take_server_seek(), s.pending_backoff_ms()
+                ));
+                if back > 0 && !seqs[0].is_empty() {
+                    s.seek(seqs[0][0].1 - back);
+                    (back, seqs) = (0, Default::default());
+                }
+            }
+            log.push(format!("  first media after {first:?}; {:?}; {:?}", s.live_head(), s.stats));
+            for q in &seqs {
+                log.push(format!("  {} segments {:?}..{:?}", q.len(), q.first(), q.last()));
+                if q.len() < 3 || q.windows(2).any(|w| w[1].0 != w[0].0 + 1) {
+                    bail!("segments don't follow: {q:?}");
+                }
+            }
+            Ok(())
+        };
+    let failed: Vec<String> = std::thread::scope(|sc| {
+        let runs: Vec<_> = ids
+            .split(',')
+            .flat_map(|id| [(id, 0), (id, 3_600_000)])
+            .map(|(id, back)| {
+                let one = &one;
+                sc.spawn(move || {
+                    let mut log = Vec::new();
+                    let r = one(id, back, &mut log);
+                    println!("{}", log.join("\n"));
+                    r.err().map(|e| format!("{id} {back}: {e:#}"))
+                })
+            })
+            .collect();
+        runs.into_iter().filter_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(failed.is_empty(), "{failed:#?}");
+}

@@ -801,6 +801,38 @@ pub fn decode_reload_player_response(b: &[u8]) -> Result<Option<String>> {
     Ok(token)
 }
 
+/// `LiveMetadata`: a live stream's newest segment and seekable range, in each answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveMetadata {
+    pub head_sequence: Option<i64>,
+    pub head_time_ms: Option<i64>,
+    pub min_seekable_ms: Option<i64>,
+    pub max_seekable_ms: Option<i64>,
+}
+
+impl LiveMetadata {
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut m = LiveMetadata::default();
+        let (mut min, mut max) = ((None, 0), (None, 0));
+        let mut r = Reader::new(b);
+        for (n, v) in &mut r {
+            match n {
+                3 => m.head_sequence = Some(v.i64()),
+                4 => m.head_time_ms = Some(v.i64()),
+                12 => min.0 = Some(v.i64()),
+                13 => min.1 = v.i32(),
+                14 => max.0 = Some(v.i64()),
+                15 => max.1 = v.i32(),
+                _ => {}
+            }
+        }
+        check(&r, "LiveMetadata")?;
+        let ms = |(t, scale): (Option<i64>, i32)| t.filter(|_| scale > 0).map(|t| ticks_ms(t, scale as i64));
+        (m.min_seekable_ms, m.max_seekable_ms) = (ms(min), ms(max));
+        Ok(m)
+    }
+}
+
 /// `SabrSeek`: the server moves the playhead (seek time in `timescale` units).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SabrSeek {

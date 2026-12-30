@@ -7,6 +7,7 @@
 //! - [`proto`]: hand-written protobuf codec for the needed messages,
 //! - [`ump`]: incremental UMP framing parser,
 //! - [`formats`]: format selection helpers (best H.264/VP9/AV1 ≤ height, best AAC/Opus),
+//! - [`prefetch`]: the next answers of a live stream, asked for ahead,
 //! - [`client`]: [`SabrStream`], the session that yields [`Segment`]s.
 //!
 //! See `client.rs` for the protocol notes; `live.rs` holds the `#[ignore]` live tests.
@@ -33,10 +34,17 @@
 //! 62 s every time (attestation required; ANDROID_VR just answers without media), VISIONOS in 3 of
 //! the 8. The TV client, signed in or not, gets 41 formats with URLs and no SABR URL. So SABR is
 //! still no replacement for direct URLs; an attestation demand ends the stream and the app then
-//! asks the TV client (`player.rs`, `refused`). Live streams are not done over SABR.
+//! asks the TV client (`player.rs`, `refused`).
+//!
+//! Live streams, measured 2026-12-30 (`live_streams`, VISIONOS, segments of 1, 2 and 5 s): they
+//! start at the newest segment or in the past and go on without a gap, but in 7 of
+//! 10 runs the attestation wall came 29 s after the start, however much was played by then (in a
+//! later round of 6 not within the 30 s tried). The app plays live streams from their
+//! `&sq=` URLs; the feed engine has no live SABR transport.
 
 pub mod client;
 pub mod formats;
+pub mod prefetch;
 pub mod proto;
 pub mod ump;
 

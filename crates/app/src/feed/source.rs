@@ -652,6 +652,17 @@ pub fn run_sabr(
             }
             continue;
         }
+        if s.take_renewal_wish() {
+            // The media crawls on every host of this session: another one may name others.
+            match sabr_session(&http, &tv, &resolved, None, &refresh).and_then(|pr| s.swap_session(&pr)) {
+                Ok(()) => {
+                    crate::log("feed: SABR: slow media servers, going on with a new session");
+                    renewed = Instant::now();
+                }
+                Err(e) => crate::log(&format!("feed: SABR: slow media servers and no new session: {e:#}")),
+            }
+            continue;
+        }
         s.set_player_time(Some(ctl.playhead_ns.load(Relaxed).max(0) / 1_000_000));
         let segs = match s.poll_segments() {
             Ok(v) => {
