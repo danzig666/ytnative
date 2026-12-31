@@ -78,6 +78,10 @@ pub fn lists_decoder(json: &str, name: &str) -> Option<bool> {
 pub fn webos3() -> bool {
     (1..=3).contains(&plx_platform::tv::device::info().major)
 }
+#[cfg(windows)]
+pub fn webos3() -> bool {
+    false
+}
 
 /// Whether engine B may pick AV1 formats: what the decoder list says, and without a readable one
 /// (webOS 3.9's sandbox hides it, #7) not on webOS 4 or older, whose sets have no AV1 decoder.

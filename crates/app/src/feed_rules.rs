@@ -23,6 +23,39 @@ pub fn hdr10_source_info(envelope: &str, color: &yt_core::demux::Color) -> Optio
     Some(v.to_string())
 }
 
+/// How far the fetchers read ahead of the playhead, and how many bytes a lane may hold.
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadAhead {
+    /// Content time.
+    pub ns: i64,
+    pub video_bytes: usize,
+    pub audio_bytes: usize,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl ReadAhead {
+    /// 4K VP9 runs ~2.5 MB/s; 4K60 HDR AV1 averages 3.5 MB/s with 6.7 s segments of up to 54 MB,
+    /// so 48 MB held barely one of them.
+    const NORMAL: ReadAhead = ReadAhead { ns: 30_000_000_000, video_bytes: 80 << 20, audio_bytes: 6 << 20 };
+    /// webOS 3: the TV killed the app for its memory in 4K60 HDR. These held on a 2017 OLED (#7).
+    /// The segment under way still comes on top.
+    const WEBOS3: ReadAhead = ReadAhead { ns: 8_000_000_000, video_bytes: 12 << 20, audio_bytes: 2 << 20 };
+
+    pub fn of(webos3: bool) -> ReadAhead {
+        if webos3 { Self::WEBOS3 } else { Self::NORMAL }
+    }
+
+    /// Hard ceilings for the SABR lanes: one may pass its cap (not these) while the other is empty.
+    pub fn video_hard(&self) -> usize {
+        self.video_bytes + self.video_bytes / 2
+    }
+
+    pub fn audio_hard(&self) -> usize {
+        2 * self.audio_bytes
+    }
+}
+
 /// Buffer this much video and audio (paused) before Play, after a Load or a seek.
 pub const PRIME_NS: i64 = 700_000_000;
 pub const PRIME_AUDIO_NS: i64 = 300_000_000;
@@ -239,6 +272,15 @@ mod stall_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webos_3_reads_less_ahead() {
+        let (old, new) = (ReadAhead::of(true), ReadAhead::of(false));
+        assert_eq!((new.video_bytes, new.video_hard(), new.audio_hard()), (80 << 20, 120 << 20, 12 << 20));
+        assert_eq!((old.video_bytes, old.video_hard(), old.audio_hard()), (12 << 20, 18 << 20, 4 << 20));
+        // Still more than playback waits for before it starts.
+        assert!(old.ns > PRIME_VIDEO_MAX_NS);
+    }
 
     #[test]
     fn a_pq_picture_is_declared_hdr10() {

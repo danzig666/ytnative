@@ -9,7 +9,10 @@ use plx_ui::tex::{self, Decoded, PosterError, PosterReady, Tex, Uploader, Warm};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
-const WORKERS: usize = 3;
+/// Threads downloading and decoding; one fewer on webOS 3, which is short of memory (#7).
+fn workers() -> usize {
+    if crate::device::webos3() { 2 } else { 3 }
+}
 /// A whole thumbnail download.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -93,7 +96,7 @@ impl Thumbs {
         st.queue.push_back((k, url.to_string()));
         if !st.started {
             st.started = true;
-            for i in 0..WORKERS {
+            for i in 0..workers() {
                 let _ = plx_base::task::spawn(if i == 0 { "thumb0" } else { "thumb" }, || (*THUMBS).work());
             }
         }

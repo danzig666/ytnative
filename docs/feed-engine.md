@@ -100,7 +100,7 @@ plx-native's `PAYLOAD_AV` template, codecs and envelope spliced in (`payload::bu
 
 One feed thread per session makes every Starfish call (Load, Feed, Play, Pause, Seek, pushEOS,
 Unload), so a Seek never races a Feed. Fetcher threads fill two lanes (bounded queues of framed
-units; read-ahead 30 s / 48 MB video, 6 MB audio).
+units; read-ahead 30 s / 80 MB video, 6 MB audio; webOS 3: 8 s / 12 MB / 2 MB, #7).
 
 1. Wait for both tracks and the first video keyframe (≤ 30 s), build the payload, Load, wait for
    `loadCompleted` (≤ 10 s; type-18 error before it = refused).

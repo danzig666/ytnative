@@ -14,15 +14,11 @@ use yt_core::demux::framing::Framer;
 use yt_core::demux::ranged::RangedTrack;
 use yt_core::demux::{AccessUnit, Container, Demuxer, Kind, TrackInfo};
 
-/// How far (content time) a fetcher reads ahead of the playhead.
-pub const READ_AHEAD_NS: i64 = 30_000_000_000;
-/// Byte cap per lane (4K VP9 runs ~2.5 MB/s; 4K60 HDR AV1 averages 3.5 MB/s with 6.7 s segments
-/// of up to 54 MB, so 48 MB held barely one of them).
-pub const VIDEO_MAX_BYTES: usize = 80 << 20;
-pub const AUDIO_MAX_BYTES: usize = 6 << 20;
-/// Hard byte ceilings for the SABR lanes: one may pass its cap (not these) while the other is empty.
-const VIDEO_HARD_MAX_BYTES: usize = VIDEO_MAX_BYTES + VIDEO_MAX_BYTES / 2;
-const AUDIO_HARD_MAX_BYTES: usize = 2 * AUDIO_MAX_BYTES;
+/// This TV's read-ahead: how far (content time), and the byte caps per lane.
+fn limits() -> crate::feed_rules::ReadAhead {
+    crate::feed_rules::ReadAhead::of(crate::device::webos3())
+}
+
 /// On a seek, audio starts this much before the target, so it covers the video keyframe at or
 /// before the target (YouTube GOPs are at most ~5 s); the engine drops audio before that keyframe.
 const AUDIO_SEEK_LEAD_NS: i64 = 5_000_000_000;
@@ -48,10 +44,10 @@ struct LaneState {
 }
 
 impl LaneState {
-    /// Under `max_bytes`, and empty or less than [`READ_AHEAD_NS`] ahead of the playhead.
+    /// Under `max_bytes`, and empty or less than [`limits`]' time ahead of the playhead.
     fn has_room(&self, ctl: &SourceCtl, max_bytes: usize) -> bool {
         let ahead = self.end_ns - ctl.playhead_ns.load(Relaxed);
-        self.bytes < max_bytes && (self.q.is_empty() || ahead < READ_AHEAD_NS)
+        self.bytes < max_bytes && (self.q.is_empty() || ahead < limits().ns)
     }
 }
 
@@ -398,7 +394,7 @@ pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<
     // (measured: 20-30 Mbit/s on a kept connection, 280 Mbit/s on a new one; a 30 MB segment
     // on one new connection still slowed down halfway).
     track.set_fresh_connections(ranged_client);
-    let max_bytes = if kind == Kind::Video { VIDEO_MAX_BYTES } else { AUDIO_MAX_BYTES };
+    let max_bytes = if kind == Kind::Video { limits().video_bytes } else { limits().audio_bytes };
     let lead = if kind == Kind::Audio { AUDIO_SEEK_LEAD_NS } else { 0 };
     let (mut gen, target) = ctl.current();
     let mut seg = track.segment_at(target - lead);
@@ -631,10 +627,10 @@ pub fn run_sabr(
             wait_unless(200, &abort);
             continue;
         }
-        let vf = video.fill(&ctl, VIDEO_MAX_BYTES, VIDEO_HARD_MAX_BYTES);
-        let af = itags.1.is_some().then(|| audio.fill(&ctl, AUDIO_MAX_BYTES, AUDIO_HARD_MAX_BYTES));
+        let vf = video.fill(&ctl, limits().video_bytes, limits().video_hard());
+        let af = itags.1.is_some().then(|| audio.fill(&ctl, limits().audio_bytes, limits().audio_hard()));
         if !sabr_may_poll(vf, af) {
-            let _ = if !vf.room { video.wait_room(&ctl, VIDEO_MAX_BYTES) } else { audio.wait_room(&ctl, AUDIO_MAX_BYTES) };
+            let _ = if !vf.room { video.wait_room(&ctl, limits().video_bytes) } else { audio.wait_room(&ctl, limits().audio_bytes) };
             continue;
         }
         // The server's pause between answers, here rather than in the poll: a seek ends it.
@@ -805,7 +801,7 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             let _ = lane.wait_room(&ctl, 0);
             continue;
         }
-        if !lane.wait_room(&ctl, if kind == Kind::Video { VIDEO_MAX_BYTES } else { AUDIO_MAX_BYTES }) {
+        if !lane.wait_room(&ctl, if kind == Kind::Video { limits().video_bytes } else { limits().audio_bytes }) {
             continue;
         }
         let r = http.get(format!("{url}&sq={seq}")).header("user-agent", &ua).send();
