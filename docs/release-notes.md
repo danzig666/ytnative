@@ -1,2 +1,0 @@
-- Fixed: in some videos the picture froze seconds before the end while the sound went on. YouTube's AV1 version of those videos is cut short, so the app now picks a complete one.
-- Fixed: some videos with dubs showed the picture made for a dub in another language, or could fail to start, while playing the original sound.
