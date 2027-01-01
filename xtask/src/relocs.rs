@@ -5,6 +5,8 @@
 //! reads the unwind table in the gap as relocations too and writes into read-only memory: the app
 //! crashes before `main` (seen on an LG webOS 3.7 projector; PR #33 by chrisbrummel, who found it
 //! and wrote the first, Python, version of this repair).
+//! A library opened with RTLD_NOW hits the same: the text shaper crashed webOS 4.1 (glibc 2.19)
+//! when the first card with such a title was drawn (#101).
 //!
 //! [`repair`] makes the two tables adjacent in the shipped (stripped) binary. Copies of both go
 //! right after the zero-filled BSS of the last writable LOAD segment, which is extended to hold

@@ -1,0 +1,1 @@
+- **Fixed: on webOS 4 the app could crash while scrolling**, as soon as a title in Arabic, Hebrew, Hindi or a similar script came up. Thanks to spguard13 for the detailed report with the crash log and the steps to reproduce it!

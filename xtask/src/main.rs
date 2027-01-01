@@ -242,19 +242,25 @@ fn build() -> Result<()> {
     if !st.success() {
         bail!("zig objcopy --strip-all failed");
     }
-    // Old ARM loaders (webOS 3) read lld's gap between the two relocation tables as relocations
-    // and crash before main: the shipped copy gets them side by side (relocs.rs, PR #33).
-    let shipped = std::fs::read(binary())?;
-    let fixed = relocs::repair(&shipped).context("relocation layout for old loaders")?;
-    if fixed != shipped {
-        std::fs::write(binary(), &fixed)?;
-        println!("relocation tables made adjacent for old ARM loaders (+{} KiB)", (fixed.len() - shipped.len()) / 1024);
-    }
+    repair_relocs(&binary())?;
     let size = std::fs::metadata(binary())?.len();
     let dbg = std::fs::metadata(debug_binary())?.len();
     println!("built {} ({} KiB; {} KiB with debug info in ytnative.debug)", binary().display(), size / 1024, dbg / 1024);
     checks::needed(&binary(), true)?;
     build_textshape()
+}
+
+/// Old ARM loaders (webOS 3 and 4) read lld's gap between the two relocation tables as relocations
+/// and crash: before main for the app (PR #33), on the first text that needs shaping for the
+/// library (#101). Every shipped ELF gets the tables side by side (relocs.rs).
+fn repair_relocs(path: &Path) -> Result<()> {
+    let shipped = std::fs::read(path)?;
+    let fixed = relocs::repair(&shipped).with_context(|| format!("relocation layout of {} for old loaders", path.display()))?;
+    if fixed != shipped {
+        std::fs::write(path, &fixed)?;
+        println!("{}: relocation tables made adjacent for old ARM loaders (+{} KiB)", path.display(), (fixed.len() - shipped.len()) / 1024);
+    }
+    Ok(())
 }
 
 /// The text shaper (`native/textshape`), shipped beside the binary as `libass-plx.so.0`: linked
@@ -276,6 +282,7 @@ fn build_textshape() -> Result<()> {
     if !st.success() {
         bail!("building native/textshape failed");
     }
+    repair_relocs(&textshape_lib())?;
     println!("built {} ({} KiB)", textshape_lib().display(), std::fs::metadata(textshape_lib())?.len() / 1024);
     Ok(())
 }
