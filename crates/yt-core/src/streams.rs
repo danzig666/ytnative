@@ -474,6 +474,7 @@ fn is_dub_transcript(t: &Value, dubbed: &[String]) -> bool {
 
 fn build(client: Client, video_id: &str, pr: Value) -> Resolved {
     let d = &pr["videoDetails"];
+    let length_secs = d["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     let sd = &pr["streamingData"];
     let caps = &pr["captions"]["playerCaptionsTracklistRenderer"];
     // Languages of the auto-dubbed audio tracks ("de-DE.10" -> "de-DE"): each has its own
@@ -509,10 +510,10 @@ fn build(client: Client, video_id: &str, pr: Value) -> Resolved {
         title: d["title"].as_str().unwrap_or("").to_string(),
         author: d["author"].as_str().unwrap_or("").to_string(),
         channel_id: d["channelId"].as_str().unwrap_or("").to_string(),
-        length_secs: d["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+        length_secs,
         is_live: d["isLive"].as_bool().unwrap_or(false),
         is_upcoming: d["isUpcoming"].as_bool().unwrap_or(false),
-        adaptive: sd["adaptiveFormats"].as_array().cloned().unwrap_or_default(),
+        adaptive: crate::sabr::formats::without_misfits(sd["adaptiveFormats"].as_array().cloned().unwrap_or_default(), length_secs),
         hls: sd["hlsManifestUrl"].as_str().map(str::to_string),
         dash_live: sd["dashManifestUrl"].as_str().map(str::to_string),
         sabr: sd["serverAbrStreamingUrl"].as_str().map(str::to_string),

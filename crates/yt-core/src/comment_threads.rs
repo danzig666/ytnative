@@ -292,7 +292,7 @@ pub(crate) fn decode_b64(s: &str) -> Option<Vec<u8>> {
 }
 
 /// URL-safe base64 with the padding percent-encoded, as YouTube writes continuations.
-fn encode_b64(data: &[u8]) -> String {
+pub(crate) fn encode_b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for chunk in data.chunks(3) {
