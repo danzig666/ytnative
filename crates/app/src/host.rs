@@ -1011,7 +1011,7 @@ impl AppRig {
         s.rated.clear();
         s.youtube_progress.clear();
         s.bell.clear();
-        s.playlist_options.clear();
+        s.forget_playlist_state();
         s.video_info = None;
         self.subs_restore = None;
         self.name_refreshed = false;
@@ -2178,12 +2178,9 @@ impl AppRig {
                     }
                     out.push((addr, YtMsg::Acted));
                 }
-                Work::Playlists(epoch, v, mut opts) => {
-                    // The playlists that hold the video first (in YouTube's order otherwise), as
-                    // SmartTube lists them: removing the video is then the first thing in reach.
+                Work::Playlists(epoch, v, opts) => {
                     if epoch == self.account_epoch {
-                        opts.sort_by_key(|o| !o.contains);
-                        self.store.playlist_options.insert(v, opts);
+                        self.store.set_playlist_options(v, opts, self.now_ms);
                     }
                     out.push((addr, YtMsg::Acted));
                 }
@@ -2974,11 +2971,7 @@ impl AppRig {
             Undo::Subscribed { id, set, was } => back(&mut self.store.subscribed, id, set, was),
             Undo::Rated { id, set, was } => back(&mut self.store.rated, id, set, was),
             Undo::Playlist { playlist_id, video_id, set } => {
-                if let Some(o) = self.store.playlist_options.get_mut(&video_id).and_then(|l| l.iter_mut().find(|o| o.playlist_id == playlist_id)) {
-                    if o.contains == set {
-                        o.contains = !set;
-                    }
-                }
+                self.store.undo_playlist_edit(&video_id, &playlist_id, set);
             }
             Undo::Bell { id, name, set, was, listed } => {
                 if self.store.bell.get(&id) == Some(&set) {
@@ -4368,11 +4361,8 @@ impl Rig<YtHost> for AppRig {
                         undo = Some(Undo::Rated { id: video_id.clone(), set: s, was });
                     }
                     UserAction::Playlist { playlist_id, video_id, add } => {
-                        if let Some(o) = self.store.playlist_options.get_mut(video_id).and_then(|l| l.iter_mut().find(|o| &o.playlist_id == playlist_id)) {
-                            if o.contains != *add {
-                                undo = Some(Undo::Playlist { playlist_id: playlist_id.clone(), video_id: video_id.clone(), set: *add });
-                            }
-                            o.contains = *add;
+                        if self.store.edit_playlist(video_id, playlist_id, *add, self.now_ms) {
+                            undo = Some(Undo::Playlist { playlist_id: playlist_id.clone(), video_id: video_id.clone(), set: *add });
                         }
                         // Taken out: its card leaves the playlist's page at once, as with the card's own menu.
                         if !*add {

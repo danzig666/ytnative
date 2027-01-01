@@ -592,6 +592,7 @@ pub fn run_sabr(
         Ok(s) => s,
         Err(e) => return fail(format!("SABR: {e:#}")),
     };
+    s.set_ahead_limits(limits().video_bytes / 2, limits().ns / 1_000_000);
     let (mut gen, target) = ctl.current();
     if target > 0 {
         s.seek(target / 1_000_000);
@@ -601,6 +602,7 @@ pub fn run_sabr(
     let mut failures = 0;
     // When the session was last renewed for the server's asking, and for its expiry.
     let mut swapped: Option<Instant> = None;
+    let mut with_token = false;
     let mut renewed = Instant::now();
     let mut ended: Option<String> = None;
     while !ctl.stop.load(Relaxed) {
@@ -674,12 +676,19 @@ pub fn run_sabr(
                 }
                 if let Some(k) = known.filter(|k| k.wants_session()) {
                     // The server asked for a new player response, or refused what the last one
-                    // gave: the stream goes on with a new one, the buffer playing meanwhile.
-                    if swapped.is_some_and(|t| t.elapsed() < SABR_SESSION_MIN) {
+                    // gave: the stream goes on with a new one, the buffer playing meanwhile. Asked
+                    // for without the server's token first: SmartTube's sessions fetched with it
+                    // were refused at their first request each time (031e66a0).
+                    let soon = swapped.is_some_and(|t| t.elapsed() < SABR_SESSION_MIN);
+                    let token = k.reload_token().filter(|_| soon && !with_token);
+                    with_token = token.is_some();
+                    // Before any media came, no session gives this client the video.
+                    let never = matches!(k, SabrFailure::ReloadPlayerResponse { .. }) && !s.has_media();
+                    if never || (soon && token.is_none()) {
                         ended = Some(format!("{e:#}"));
                         continue;
                     }
-                    match sabr_session(&http, &tv, &resolved, k.reload_token(), &refresh).and_then(|pr| s.swap_session(&pr)) {
+                    match sabr_session(&http, &tv, &resolved, token, &refresh).and_then(|pr| s.swap_session(&pr)) {
                         Ok(()) => {
                             crate::log("feed: SABR: going on with a new player response");
                             swapped = Some(Instant::now());

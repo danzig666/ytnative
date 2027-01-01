@@ -561,6 +561,36 @@ fn live_new_session_midway() {
     }
 }
 
+/// Three answers at a time, and a seek: the segments go on without a gap or a repeat.
+#[test]
+#[ignore]
+fn live_ahead() {
+    let http = http();
+    let cfg = bootstrap::fetch(&http).unwrap();
+    let pr = Api { http: &http, cfg: &cfg }.player(Client::VisionOs, &video_id(), None).unwrap();
+    let client = ClientInfo::from_innertube(&Client::VisionOs.context(&cfg).0).unwrap();
+    for (v, a) in [(298, 140), (302, 251)] {
+        let mut s = SabrStream::from_player_response(http.clone(), &pr, client.clone(), Client::VisionOs.user_agent(), Some(v), Some(a)).unwrap();
+        s.vod_ahead.forced = 3;
+        for from in [0, 20_000] {
+            if from > 0 {
+                s.seek(from);
+            }
+            let mut seqs: [Vec<i64>; 2] = Default::default();
+            while s.buffered_until(Track::Video).unwrap_or(0) < from + 30_000 {
+                for x in s.next_segments().unwrap().iter().filter(|x| !x.is_init) {
+                    seqs[(x.track == Track::Audio) as usize].push(x.sequence);
+                }
+            }
+            println!("{v}+{a} from {from}: video {:?}, audio {:?}; {:?}", seqs[0], seqs[1], s.stats);
+            for q in &seqs {
+                assert!(q.len() > 1 && q.windows(2).all(|w| w[1] == w[0] + 1), "{q:?}");
+            }
+        }
+        assert!(s.stats.prefetched > 0, "none was of use");
+    }
+}
+
 /// A dubbed track repeats the original's itag: its segments must be told apart by the xtags.
 #[test]
 #[ignore]

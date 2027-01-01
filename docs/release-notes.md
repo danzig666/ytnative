@@ -1,1 +1,2 @@
 - **Fixed: on webOS 4 the app could crash while scrolling**, as soon as a title in Arabic, Hebrew, Hindi or a similar script came up. Thanks to spguard13 for the detailed report with the crash log and the steps to reproduce it!
+- **Watch later and playlists:** a list's last page no longer starts loading the list over again, a video you removed doesn't come back when more of the list loads, and "Save to playlist" shows the right state when you open it again straight after a change.

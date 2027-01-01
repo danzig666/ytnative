@@ -368,6 +368,10 @@ pub struct Feed {
     pub failed_gen: u32,
     /// The first row is this TV's "Continue watching" (Home only, [`Store::refresh_continue_row`]).
     pub continue_row: bool,
+    /// The next pages asked for already: Watch later's last page names its first one again.
+    asked: std::collections::HashSet<String>,
+    /// Videos taken out of this playlist: a page asked for before that still has them.
+    removed: std::collections::HashSet<String>,
 }
 
 /// One row (shelf) of a feed: its title, its cards' range in `Feed::cards`, and the token for
@@ -427,6 +431,9 @@ pub struct Comments {
     pub gen: u32,
 }
 
+/// How long an edit made here counts more than YouTube's answers.
+const PLAYLIST_EDIT_MS: u32 = 10 * 60 * 1000;
+
 #[derive(Default)]
 pub struct Store {
     /// Search result pages open now (a count per search), and those left since, oldest first:
@@ -451,6 +458,9 @@ pub struct Store {
     pub sb_offered: bool,
     /// Playlists for the "Save to playlist" picker: video id -> options.
     pub playlist_options: HashMap<String, Vec<yt_core::actions::PlaylistOption>>,
+    /// (video id, playlist id) -> put in or taken out here, and when: YouTube goes on reporting
+    /// the old state for a while (SmartTube 8e0f8037).
+    playlist_edits: HashMap<(String, String), (bool, u32)>,
     /// The list the playing video was started from ([`crate::play_queue::PlayQueue`]): what plays
     /// next, Previous / Next, the player's playlist row. It ends when the viewer leaves the player.
     pub play_queue: Option<crate::play_queue::PlayQueue>,
@@ -592,7 +602,8 @@ impl Store {
     pub fn apply(&mut self, k: &FeedKey, page: Page, append: bool) {
         let filter = Filter::from(&self.settings, k);
         let mut seen: std::collections::HashSet<String> = if append {
-            self.cards(k).iter().map(|c| c.item.id.clone()).collect()
+            let removed = self.feed(k).into_iter().flat_map(|f| f.removed.iter().cloned());
+            self.cards(k).iter().map(|c| c.item.id.clone()).chain(removed).collect()
         } else {
             Default::default()
         };
@@ -669,7 +680,10 @@ impl Store {
         if append {
             f.cards.extend(fresh);
             f.shelves.extend(rows);
+            f.asked.extend(f.continuation.take());
         } else {
+            f.asked.clear();
+            f.removed.clear();
             f.cards = fresh;
             f.shelves = rows;
             f.continue_row = continue_row;
@@ -677,7 +691,7 @@ impl Store {
                 f.title = t;
             }
         }
-        f.continuation = page.continuation;
+        f.continuation = page.continuation.filter(|c| !f.asked.contains(c));
         f.loading = false;
         f.error = None;
         f.gen += 1;
@@ -768,6 +782,46 @@ impl Store {
         })
     }
 
+    /// YouTube's answer to which playlists hold the video, with the edits made here just before.
+    /// Those that do go first (YouTube's order otherwise), as SmartTube lists them: removing the
+    /// video is then the first thing in reach.
+    pub fn set_playlist_options(&mut self, video_id: String, mut opts: Vec<yt_core::actions::PlaylistOption>, now_ms: u32) {
+        self.playlist_edits.retain(|_, (_, at)| now_ms.wrapping_sub(*at) < PLAYLIST_EDIT_MS);
+        for o in &mut opts {
+            if let Some((add, _)) = self.playlist_edits.get(&(video_id.clone(), o.playlist_id.clone())) {
+                o.contains = *add;
+            }
+        }
+        opts.sort_by_key(|o| !o.contains);
+        self.playlist_options.insert(video_id, opts);
+    }
+
+    /// The video is put in or taken out of a playlist. Returns whether that changes what is known.
+    pub fn edit_playlist(&mut self, video_id: &str, playlist_id: &str, add: bool, now_ms: u32) -> bool {
+        self.playlist_edits.insert((video_id.to_string(), playlist_id.to_string()), (add, now_ms));
+        let known = self.playlist_options.get_mut(video_id).and_then(|l| l.iter_mut().find(|o| o.playlist_id == playlist_id));
+        known.is_none_or(|o| std::mem::replace(&mut o.contains, add) != add)
+    }
+
+    /// YouTube did not take the edit to `set`.
+    pub fn undo_playlist_edit(&mut self, video_id: &str, playlist_id: &str, set: bool) {
+        let key = (video_id.to_string(), playlist_id.to_string());
+        if self.playlist_edits.get(&key).is_some_and(|(add, _)| *add != set) {
+            return; // edited again since
+        }
+        self.playlist_edits.remove(&key);
+        if let Some(o) = self.playlist_options.get_mut(video_id).and_then(|l| l.iter_mut().find(|o| o.playlist_id == playlist_id)) {
+            if o.contains == set {
+                o.contains = !set;
+            }
+        }
+    }
+
+    pub fn forget_playlist_state(&mut self) {
+        self.playlist_options.clear();
+        self.playlist_edits.clear();
+    }
+
     /// The video is in Watch later, as YouTube last said and the app has changed since; None: not
     /// known (never asked, or the answer failed).
     pub fn in_watch_later(&self, video_id: &str) -> Option<bool> {
@@ -819,6 +873,7 @@ impl Store {
                 continue;
             }
             while let Some(i) = f.cards.iter().position(|c| c.video_id() == Some(video_id)) {
+                f.removed.insert(f.cards[i].item.id.clone());
                 f.remove_card(i);
                 f.gen += 1;
             }
@@ -1375,6 +1430,54 @@ mod tests {
         assert_ne!(st.feed(&wl).unwrap().gen, gen);
         assert_eq!(shown(&other).len(), 5);
         assert_eq!(shown(&home).len(), 5);
+    }
+
+    #[test]
+    fn a_playlist_edit_outlives_youtubes_old_answer() {
+        let mut st = Store::new(Settings::default());
+        let answer = |wl, pl| [("WL", wl), ("PL1", pl)].map(|(id, contains)| yt_core::actions::PlaylistOption { playlist_id: id.into(), title: String::new(), contains, privacy: None }).to_vec();
+        let has = |st: &Store, pl: &str| st.playlist_options["v"].iter().find(|o| o.playlist_id == pl).unwrap().contains;
+        st.set_playlist_options("v".into(), answer(false, true), 0);
+        assert_eq!(st.playlist_options["v"][0].playlist_id, "PL1");
+        assert!(st.edit_playlist("v", "WL", true, 1000) && !st.edit_playlist("v", "PL1", true, 1000));
+        st.set_playlist_options("v".into(), answer(false, false), 2000);
+        assert!(has(&st, "WL") && has(&st, "PL1") && st.in_watch_later("v") == Some(true));
+        // Refused: as YouTube says again.
+        st.undo_playlist_edit("v", "WL", true);
+        assert!(!has(&st, "WL"));
+        st.set_playlist_options("v".into(), answer(false, false), 3000);
+        assert!(!has(&st, "WL") && has(&st, "PL1"));
+        // Later YouTube knows better.
+        st.set_playlist_options("v".into(), answer(false, false), 1000 + PLAYLIST_EDIT_MS);
+        assert!(!has(&st, "PL1"));
+        // Edited with no answer yet.
+        assert!(st.edit_playlist("w", "WL", true, 0));
+    }
+
+    #[test]
+    fn a_list_ends_when_its_last_page_names_an_earlier_one() {
+        let mut st = Store::new(Settings::default());
+        let wl = FeedKey::browse("VLWL", None);
+        let page = |ids: &[&str], next: &str| {
+            let mut p = home_page();
+            let card = p.shelves[0].items[0].clone();
+            p.shelves.truncate(1);
+            p.shelves[0].items = ids.iter().map(|id| Item { id: id.to_string(), endpoint: Some(Endpoint::Watch { video_id: id.to_string(), playlist_id: None, params: None }), ..card.clone() }).collect();
+            p.continuation = Some(next.into());
+            p
+        };
+        let next = |st: &Store| st.feed(&wl).unwrap().continuation.clone();
+        st.apply(&wl, page(&["a", "b"], "p2"), false);
+        st.remove_playlist_cards("WL", "b");
+        // A page asked for before the removal still has the video.
+        st.apply(&wl, page(&["b", "c"], "p3"), true);
+        assert_eq!(st.cards(&wl).iter().map(|c| c.item.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(next(&st).as_deref(), Some("p3"));
+        st.apply(&wl, page(&["d"], "p2"), true);
+        assert_eq!(next(&st), None);
+        // Loaded anew, it starts over.
+        st.apply(&wl, page(&["b"], "p2"), false);
+        assert_eq!((next(&st).as_deref(), st.cards(&wl).len()), (Some("p2"), 1));
     }
 
     /// The Library opens its playlists as tabs of its own page, with the playlist in the params (#93).

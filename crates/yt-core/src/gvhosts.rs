@@ -1,5 +1,5 @@
 //! The other host a googlevideo media URL can be asked on, and the media networks that failed
-//! lately (SmartTube's `GoogleVideoHosts`, reviewed through 2026-12-30).
+//! lately (SmartTube's `GoogleVideoHosts`, reviewed through 2027-01-01).
 //!
 //! A media URL names its server's network (`rr1---sn-4gxb5u-qo3l.googlevideo.com`) and, in
 //! `mn=` and `fvip=`, a second one: `r{fvip}---{mn[1]}.googlevideo.com` with `fallback_count=1`,
@@ -9,7 +9,8 @@
 //! cache misses.
 //!
 //! For SABR streams it also remembers where a network's redirects ended up (the next stream starts
-//! there when its URL names that host) and which networks crawled (no redirect leads back there).
+//! there when its URL names that host) and which networks were left (crawled, or had nothing of the
+//! video): no redirect leads back there, and for a day a URL's other host is asked first.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -30,6 +31,8 @@ const MAX_REDIRECT_HOPS: usize = 4;
 const MAX_REDIRECTS: usize = 32;
 /// How long a network whose media crawled is not gone back to for a redirect.
 const AVOIDED_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a URL's other host is asked before a network that was left.
+const LEFT_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// A network's last failure: when, and how long it is skipped for it.
 #[derive(Clone, Copy)]
@@ -53,7 +56,7 @@ impl Failure {
 static FAILED: Mutex<Option<HashMap<String, Failure>>> = Mutex::new(None);
 /// By network: the one it redirected to last, and when.
 static REDIRECTS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
-/// By network: when it crawled.
+/// By network: when it was left.
 static AVOIDED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
 fn host_of(url: &str) -> Option<&str> {
@@ -117,6 +120,14 @@ pub fn same_network(a: &str, b: &str) -> bool {
     net(a).is_some_and(|n| net(b) == Some(n))
 }
 
+/// The URL's network is asked again: its failure is forgotten.
+pub fn clear_failure(url: &str) {
+    let Some(net) = host_of(url).and_then(network) else { return };
+    if let Ok(mut g) = FAILED.lock() {
+        g.as_mut().and_then(|m| m.remove(&net));
+    }
+}
+
 /// Skips the network of the URL's host for a while.
 pub fn mark_failed(url: &str) {
     let Some(net) = host_of(url).and_then(network) else { return };
@@ -168,20 +179,25 @@ fn redirect_end(url: &str) -> Option<String> {
     }
 }
 
-/// The media of the URL's network crawled: no redirect is followed back there for a while.
+/// The URL's network crawled, or has nothing of the video: no redirect is followed back there for
+/// a while.
 pub fn mark_avoided(url: &str) {
     let Some(net) = host_of(url).and_then(network) else { return };
     if let Ok(mut g) = AVOIDED.lock() {
         let map = g.get_or_insert_with(HashMap::new);
-        map.retain(|_, at| at.elapsed() < AVOIDED_TTL);
+        map.retain(|_, at| at.elapsed() < LEFT_TTL);
         map.insert(net, Instant::now());
     }
 }
 
 pub fn is_avoided(url: &str) -> bool {
+    left_within(url, AVOIDED_TTL)
+}
+
+fn left_within(url: &str, ttl: Duration) -> bool {
     let Some(net) = host_of(url).and_then(network) else { return false };
     let Ok(g) = AVOIDED.lock() else { return false };
-    g.as_ref().and_then(|m| m.get(&net)).is_some_and(|at| at.elapsed() < AVOIDED_TTL)
+    g.as_ref().and_then(|m| m.get(&net)).is_some_and(|at| at.elapsed() < ttl)
 }
 
 /// The other host of the URL, if it names one that neither failed nor crawled lately.
@@ -190,11 +206,17 @@ pub fn usable_fallback(url: &str) -> Option<String> {
 }
 
 /// The URL a SABR stream starts at: on its second host when that is where the first one's network
-/// sent the last streams (each redirect costs a round trip) or when the first one failed lately.
+/// sent the last streams (each redirect costs a round trip), when the first one was left in the
+/// last day and the second wasn't, or when the first one failed lately.
 pub fn sabr_start(url: &str) -> String {
     let end = redirect_end(url);
     if let Some(other) = usable_fallback(url).filter(|f| end.is_some() && host_of(f).and_then(network) == end) {
         return other;
+    }
+    if left_within(url, LEFT_TTL) {
+        if let Some(other) = usable_fallback(url).filter(|f| !left_within(f, LEFT_TTL)) {
+            return other;
+        }
     }
     avoiding_failed(url)
 }
@@ -333,7 +355,10 @@ mod tests {
         mark_avoided(&to);
         assert_eq!(redirect_target(&from, &to), fallback_url(&to).unwrap());
         assert_eq!(redirect_target(&at("cd", "ce"), &to), to, "its other host redirected here");
+        // Nor does the next stream start there.
+        assert_eq!(sabr_start(&to), fallback_url(&to).unwrap());
         mark_avoided(&fallback_url(&to).unwrap());
         assert_eq!(redirect_target(&from, &to), to);
+        assert_eq!(sabr_start(&to), to, "both were left");
     }
 }

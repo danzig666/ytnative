@@ -8,6 +8,7 @@
 //! - [`ump`]: incremental UMP framing parser,
 //! - [`formats`]: format selection helpers (best H.264/VP9/AV1 ≤ height, best AAC/Opus),
 //! - [`prefetch`]: the next answers of a live stream, asked for ahead,
+//! - [`vod_ahead`]: the next answers of a video whose server sends them too slowly,
 //! - [`client`]: [`SabrStream`], the session that yields [`Segment`]s.
 //!
 //! See `client.rs` for the protocol notes; `live.rs` holds the `#[ignore]` live tests.
@@ -47,6 +48,7 @@ pub mod formats;
 pub mod prefetch;
 pub mod proto;
 pub mod ump;
+pub mod vod_ahead;
 
 #[cfg(test)]
 mod live;
