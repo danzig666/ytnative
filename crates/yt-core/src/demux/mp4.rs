@@ -613,9 +613,28 @@ fn parse_audio_entry(fourcc: &[u8; 4], entry: &[u8], info: &mut TrackInfo) -> Op
             info.channels = dops.get(1).copied().unwrap_or(2) as u16;
             info.sample_rate = 48_000;
         }
+        // The sample entry's own channel count is not to be trusted here (ETSI TS 102 366: readers
+        // ignore it); the decoder box has it.
+        b"ac-3" => {
+            info.codec = Codec::Ac3;
+            if let Some(&[_, b, ..]) = child(kids, b"dac3") {
+                info.channels = dolby_channels(b >> 3, b >> 2);
+            }
+        }
+        b"ec-3" => {
+            info.codec = Codec::Eac3;
+            if let Some(&[_, _, _, b, ..]) = child(kids, b"dec3") {
+                info.channels = dolby_channels(b >> 1, b);
+            }
+        }
         _ => {}
     }
     Some(())
+}
+
+/// Channels of a Dolby stream from its `acmod` (the low three bits) and `lfeon` (the lowest bit).
+fn dolby_channels(acmod: u8, lfeon: u8) -> u16 {
+    [2, 1, 2, 3, 3, 4, 4, 5][(acmod & 7) as usize] + (lfeon & 1) as u16
 }
 
 /// The AudioSpecificConfig inside an `esds` box (ES_Descriptor → DecoderConfigDescriptor →

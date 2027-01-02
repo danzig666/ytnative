@@ -141,7 +141,8 @@ Everything SmartTube users expect, rebuilt for webOS:
   held, and CH+ / CH- go a page.
 - CH+ / CH- and fast-forward / rewind can be set to video, seek, speed or chapter; optional seek
   confirmation with OK; the chapter's name when a new one starts; audio delay for lip-sync.
-- OSD, comments and subtitles are dimmed automatically over HDR video.
+- OSD, comments and subtitles are dimmed automatically over HDR video (how much is a setting).
+- Optional **5.1 surround sound** (Dolby Digital) for videos that have it, through the 4K engine.
 
 **Settings**
 - Two panes: the categories (Playback, Subtitles, SponsorBlock & DeArrow, Content filters,

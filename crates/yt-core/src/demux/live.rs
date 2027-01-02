@@ -170,6 +170,11 @@ fn verify(label: &str, source: &Path, track: &TrackInfo, aus: &[AccessUnit]) -> 
             std::fs::write(&p, aus.iter().flat_map(|a| framer.frame(a)).collect::<Vec<u8>>())?;
             Some(p)
         }
+        Codec::Ac3 | Codec::Eac3 => {
+            let p = dir.join(if track.codec == Codec::Ac3 { "es.ac3" } else { "es.eac3" });
+            std::fs::write(&p, aus.iter().flat_map(|a| framer.frame(a)).collect::<Vec<u8>>())?;
+            Some(p)
+        }
         _ => None,
     };
     if let Some(p) = es {
@@ -191,7 +196,10 @@ fn check_ranged(label: &str, candidates: &[i32]) {
     let Some(fmt) = candidates.iter().find_map(|&i| by_itag(&adaptive, i).filter(|f| f["url"].is_string())) else {
         panic!("{label}: none of itags {candidates:?} offered for {}", video_id());
     };
-    let ua = Client::VisionOs.user_agent();
+    check_format(label, &http, fmt, Client::VisionOs.user_agent());
+}
+
+fn check_format(label: &str, http: &reqwest::blocking::Client, fmt: &Value, ua: &str) {
     let mut t = RangedTrack::open(http.clone(), fmt, ua).unwrap();
     let itag = t.itag;
     let info = t.track().clone();
@@ -205,7 +213,7 @@ fn check_ranged(label: &str, candidates: &[i32]) {
         t.segments[0],
         last.offset + last.size
     );
-    let bytes = fetch_range(&http, &t.url, ua, 0, last.offset + last.size - 1).unwrap();
+    let bytes = fetch_range(http, &t.url, ua, 0, last.offset + last.size - 1).unwrap();
     let dir = out_dir(label);
     let source = dir.join(if t.container == Container::WebM { "source.webm" } else { "source.mp4" });
     std::fs::write(&source, &bytes).unwrap();
@@ -262,6 +270,25 @@ fn live_av1_2160() {
 #[ignore]
 fn live_aac() {
     check_ranged("aac", &[140]);
+}
+
+/// Both Dolby 5.1 tracks. Only the TV client is given them.
+#[test]
+#[ignore]
+fn live_dolby() {
+    let r = crate::session::Session::new().unwrap().resolve_tv("yuisPVUS_OQ").unwrap();
+    std::thread::scope(|s| {
+        for (label, itag) in [("ac3", 380), ("eac3", 328)] {
+            let r = &r;
+            s.spawn(move || {
+                let fmt = by_itag(&r.adaptive, itag).unwrap_or_else(|| panic!("itag {itag} not offered"));
+                let http = http();
+                let t = RangedTrack::open(http.clone(), fmt, r.client.user_agent()).unwrap();
+                assert_eq!((t.track().channels, t.track().sample_rate), (6, 48_000), "{label}");
+                check_format(label, &http, fmt, r.client.user_agent());
+            });
+        }
+    });
 }
 
 #[test]

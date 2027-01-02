@@ -4,6 +4,7 @@
 //! in practice, and webOS 10 refuses H.264 declared at 4K, so H.264 is only ever chosen up to
 //! 1080p; above that VP9 or AV1. Audio: Opus (251) next to VP9/AV1, AAC (140) next to H.264,
 //! each falling back to the other; AAC first for every codec on webOS 3 (`prefer_aac`).
+//! With `surround`, a Dolby 5.1 track of the same language comes before all of them.
 
 use crate::sabr::formats::{audio_codec, best_audio_of_track, video_codec, AudioCodec, VideoCodec};
 use serde_json::Value;
@@ -22,6 +23,9 @@ pub struct Request {
     pub allow_av1: bool,
     /// AAC next to VP9 and AV1 too: webOS 3 plays no Opus here, and its picture stalls with it (#7).
     pub prefer_aac: bool,
+    /// Dolby Digital 5.1 when the audio track has it (the "Surround sound" setting): plain Dolby
+    /// Digital first, which every TV, soundbar and optical cable takes.
+    pub surround: bool,
     /// Only formats with a direct `url` (ranged mode); false for SABR.
     pub need_url: bool,
     /// The audio track to play (`audioTrack.id`); `None`: the default (original) one.
@@ -42,6 +46,10 @@ impl Choice {
     }
     pub fn audio_itag(&self) -> Option<i32> {
         self.audio.as_ref().and_then(|a| a["itag"].as_i64()).map(|i| i as i32)
+    }
+    /// The sound is Dolby 5.1.
+    pub fn surround(&self) -> bool {
+        matches!(self.audio_codec, Some(AudioCodec::Ac3 | AudioCodec::Eac3))
     }
 }
 
@@ -121,7 +129,8 @@ pub fn choose(adaptive: &[Value], r: Request) -> Option<Choice> {
         VideoCodec::H264 => [AudioCodec::Aac, AudioCodec::Opus],
         _ => [AudioCodec::Opus, AudioCodec::Aac],
     };
-    let audio = prefs.iter().find_map(|ac| {
+    let dolby: &[AudioCodec] = if r.surround { &[AudioCodec::Ac3, AudioCodec::Eac3] } else { &[] };
+    let audio = dolby.iter().chain(&prefs).find_map(|ac| {
         let usable: Vec<Value> = adaptive.iter().filter(|f| !r.need_url || f["url"].is_string()).cloned().collect();
         best_audio_of_track(&usable, *ac, r.audio_track.as_deref()).cloned()
     });
@@ -149,7 +158,7 @@ mod tests {
     }
 
     fn req(max_height: u32, codec: VideoCodec) -> Request {
-        Request { max_height, codec, allow_hdr: false, allow_hlg: true, allow_av1: true, prefer_aac: false, need_url: true, audio_track: None }
+        Request { max_height, codec, allow_hdr: false, allow_hlg: true, allow_av1: true, prefer_aac: false, surround: false, need_url: true, audio_track: None }
     }
 
     #[test]
@@ -171,6 +180,29 @@ mod tests {
         // A higher resolution in another codec beats the preference.
         let c = choose(&fmts(), req(1440, VideoCodec::Av1)).unwrap();
         assert_eq!(c.video_itag(), 303);
+    }
+
+    #[test]
+    fn surround_only_when_asked_and_in_the_same_language() {
+        let a = |itag: i32, c: &str, id: &str, def: bool| json!({"itag":itag,"url":"u","mimeType":format!("audio/mp4; codecs=\"{c}\""),"bitrate":384000,"audioTrack":{"id":id,"audioIsDefault":def}});
+        let mut f: Vec<Value> = fmts().into_iter().filter(|f| f["mimeType"].as_str().unwrap().starts_with("video")).collect();
+        f.extend([a(140, "mp4a.40.2", "en.4", true), a(140, "mp4a.40.2", "de.3", false), a(328, "ec-3", "en.4", true), a(380, "ac-3", "en.4", true)]);
+        let mut r = req(2160, VideoCodec::Vp9);
+        let c = choose(&f, r.clone()).unwrap();
+        assert_eq!((c.audio_itag(), c.surround()), (Some(140), false));
+        r.surround = true;
+        let c = choose(&f, r.clone()).unwrap();
+        assert_eq!((c.audio_itag(), c.surround()), (Some(380), true));
+        // Only Dolby Digital Plus.
+        let plus: Vec<Value> = f.iter().filter(|f| f["itag"] != 380).cloned().collect();
+        assert_eq!(choose(&plus, r.clone()).unwrap().audio_itag(), Some(328));
+        // The dub has stereo only: stereo in its language, not 5.1 in another.
+        r.audio_track = Some("de.3".into());
+        let c = choose(&f, r.clone()).unwrap();
+        assert_eq!((c.audio_itag(), c.audio.unwrap()["audioTrack"]["id"].as_str()), (Some(140), Some("de.3")));
+        // No 5.1 at all.
+        r.audio_track = None;
+        assert_eq!(choose(&fmts(), r).unwrap().audio_itag(), Some(251));
     }
 
     #[test]

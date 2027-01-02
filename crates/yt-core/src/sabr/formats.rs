@@ -21,6 +21,10 @@ pub enum VideoCodec {
 pub enum AudioCodec {
     Aac,
     Opus,
+    /// Dolby Digital (itag 380), 5.1.
+    Ac3,
+    /// Dolby Digital Plus (itag 328), 5.1.
+    Eac3,
 }
 
 /// One adaptive format as SABR needs it.
@@ -107,6 +111,10 @@ pub fn audio_codec(f: &Value) -> Option<AudioCodec> {
         Some(AudioCodec::Aac)
     } else if m.contains("opus") {
         Some(AudioCodec::Opus)
+    } else if m.contains("ac-3") {
+        Some(AudioCodec::Ac3)
+    } else if m.contains("ec-3") {
+        Some(AudioCodec::Eac3)
     } else {
         None
     }

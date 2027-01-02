@@ -348,6 +348,8 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 |s, d| s.codec = cycle(&[Codec::Avc, Codec::Vp9, Codec::Av1], s.codec, d),
             ),
             Opt("HDR", |s| on_off(s.hdr), |s, _| s.hdr = !s.hdr),
+            Opt("Controls and subtitles over HDR", |s| s.hdr_controls.label().into(), |s, d| s.hdr_controls = cycle(crate::settings::HdrControls::ALL, s.hdr_controls, d)),
+            Opt("Surround sound (5.1)", |s| on_off(s.surround), |s, _| s.surround = !s.surround),
             Opt("Fast video start", |s| on_off(s.fast_start), |s, _| s.fast_start = !s.fast_start),
             Opt("Audio delay", |s| format!("{:+} ms", s.audio_delay_ms).replace("+0 ms", "0 ms"), |s, d| {
                 let steps: Vec<i32> = (-10..=10).map(|i| i * 50).collect();

@@ -439,6 +439,13 @@ fn aac_adts_and_opus_head() {
 }
 
 #[test]
+fn dolby_frames_pass_as_stored() {
+    let frame = [0x0B, 0x77, 1, 2, 3];
+    let au = AccessUnit { track: 1, kind: Kind::Audio, pts_ns: 0, dts_ns: 0, duration_ns: 32_000_000, keyframe: true, data: frame.to_vec() };
+    assert_eq!(Framer::Dolby.frame(&au), frame);
+}
+
+#[test]
 fn container_sniff() {
     assert_eq!(Container::sniff(&[0x1A, 0x45, 0xDF, 0xA3, 0]), Some(Container::WebM));
     assert_eq!(Container::sniff(b"\0\0\0\x18ftypdash"), Some(Container::Mp4));

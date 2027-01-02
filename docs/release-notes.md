@@ -1,2 +1,4 @@
 - **Fixed: on webOS 4 the app could crash while scrolling**, as soon as a title in Arabic, Hebrew, Hindi or a similar script came up. Thanks to spguard13 for the detailed report with the crash log and the steps to reproduce it!
 - **Watch later and playlists:** a list's last page no longer starts loading the list over again, a video you removed doesn't come back when more of the list loads, and "Save to playlist" shows the right state when you open it again straight after a change.
+- **New: surround sound (5.1)** for videos that have it, in Settings > Playback. It is off until you switch it on. Videos may start a little slower with it, and live streams stay in stereo. Thanks to pn-minh for the suggestion!
+- **New: choose how bright the controls and subtitles are over HDR videos** (Settings > Playback): dimmed as before, slightly dimmed or full brightness. Thanks to pn-minh for the report!

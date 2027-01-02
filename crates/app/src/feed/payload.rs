@@ -35,6 +35,10 @@ pub enum AudioDecl {
     Aac,
     /// Opus with its channel count and RFC 7845 identification header.
     Opus { channels: u8, head: Vec<u8> },
+    /// Dolby Digital, which needs nothing but its name.
+    Ac3,
+    /// Dolby Digital Plus with its channel count and sample rate in Hz (Kodi's `ac3PlusInfo`).
+    Eac3 { channels: u8, rate: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +170,12 @@ pub fn build(spec: &Spec) -> String {
                 &format!(r#"{anchor},"opusInfo":{{"channels":{channels},"sampleRate":48,"streamHeader":"{}"}}"#, base64(head)),
             );
         }
+        Some(AudioDecl::Ac3) => {} // the template's
+        Some(AudioDecl::Eac3 { channels, rate }) => {
+            p = p.replace(r#""audio":"AC3""#, r#""audio":"AC3 PLUS""#);
+            let anchor = r#""provider":"ytnative""#;
+            p = p.replace(anchor, &format!(r#"{anchor},"ac3PlusInfo":{{"channels":{channels},"frequency":{:?}}}"#, f64::from(*rate) / 1000.0));
+        }
         None => {
             p = p
                 .replace(r#","audio":"AC3""#, "")
@@ -220,6 +230,14 @@ mod tests {
         assert!(p.contains(&format!(r#""provider":"ytnative","opusInfo":{{"channels":2,"sampleRate":48,"streamHeader":"{}"}}"#, base64(&head))), "{p}");
         let p = build(&spec(VideoDecl::Av1, 1920, 1080, 24.0, Some(AudioDecl::Aac)));
         assert!(p.contains(r#""video":"AV1""#) && p.contains(r#""maxWidth":3840"#), "{p}");
+    }
+
+    #[test]
+    fn dolby_is_named_to_the_pipeline() {
+        let p = build(&spec(VideoDecl::Vp9, 3840, 2160, 24.0, Some(AudioDecl::Ac3)));
+        assert!(p.contains(r#""codec":{"video":"VP9","audio":"AC3"}"#) && !p.contains("ac3PlusInfo") && p.contains(r#""needAudio":true"#), "{p}");
+        let p = build(&spec(VideoDecl::Vp9, 3840, 2160, 24.0, Some(AudioDecl::Eac3 { channels: 6, rate: 48_000 })));
+        assert!(p.contains(r#""codec":{"video":"VP9","audio":"AC3 PLUS"}"#) && p.contains(r#""provider":"ytnative","ac3PlusInfo":{"channels":6,"frequency":48.0}"#), "{p}");
     }
 
     #[test]

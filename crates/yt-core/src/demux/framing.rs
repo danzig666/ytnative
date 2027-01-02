@@ -9,6 +9,7 @@
 //! - VP9: frames as stored (a superframe is passed whole; [`vp9_split_superframe`] exists for
 //!   tools that want single frames).
 //! - AAC: a 7-byte ADTS header built from the AudioSpecificConfig.
+//! - Dolby Digital (Plus): sync frames as stored, they carry their own headers.
 //! - Opus: raw packets; the `OpusHead` (RFC 7845) travels in the Load payload's `opusInfo`.
 
 use super::{AccessUnit, Codec, Rd, TrackInfo};
@@ -22,6 +23,7 @@ pub enum Framer {
     Vp9,
     Aac(AacConfig),
     Opus,
+    Dolby,
 }
 
 impl Framer {
@@ -38,6 +40,7 @@ impl Framer {
                 None => bail!("AAC track without a usable AudioSpecificConfig"),
             },
             Codec::Opus => Framer::Opus,
+            Codec::Ac3 | Codec::Eac3 => Framer::Dolby,
             Codec::Other(s) => bail!("unsupported codec {s:?}"),
         })
     }
@@ -48,7 +51,7 @@ impl Framer {
         match self {
             Framer::H264(c) => h264_to_annexb(c, &au.data, au.keyframe, &mut out),
             Framer::Av1 { config_obus } => av1_to_tu(&au.data, au.keyframe, config_obus, &mut out),
-            Framer::Vp9 | Framer::Opus => out.extend_from_slice(&au.data),
+            Framer::Vp9 | Framer::Opus | Framer::Dolby => out.extend_from_slice(&au.data),
             Framer::Aac(c) => {
                 out.extend_from_slice(&c.adts_header(au.data.len()));
                 out.extend_from_slice(&au.data);

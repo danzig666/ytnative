@@ -61,11 +61,13 @@ pub struct Prefs {
     pub audio_track: Option<String>,
     /// The preferred audio language ("de"): its track when none was picked.
     pub audio_language: Option<String>,
+    /// "Surround sound (5.1)": the Dolby track when the video has one.
+    pub surround: bool,
 }
 
 impl Prefs {
     pub fn new(max_height: u32, codec: VideoCodec) -> Prefs {
-        Prefs { max_height, codec, allow_hdr: false, transport: Transport::Direct, keep_live: false, audio_only: false, audio_track: None, audio_language: None }
+        Prefs { max_height, codec, allow_hdr: false, transport: Transport::Direct, keep_live: false, audio_only: false, audio_track: None, audio_language: None, surround: false }
     }
 }
 
@@ -81,7 +83,20 @@ pub struct FeedPlayer {
     /// few seconds.
     acb_refused: Option<(u32, Instant, bool)>,
     live_keep: live_keep::LiveKeep,
+    /// What starts the playing video again in stereo, while it plays with 5.1 sound.
+    stereo_start: Option<Box<StereoStart>>,
 }
+
+struct StereoStart {
+    video_id: String,
+    resolved: yt_core::streams::Resolved,
+    prefs: Prefs,
+    window_id: Option<String>,
+    refresh: Option<source::Refresh>,
+}
+
+/// The TV's player refused 5.1 sound once: stereo for the rest of this run.
+static SURROUND_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// webOS 4: the ACB plane is bound to pipeline `epoch`.
 struct FeedAcb {
@@ -101,7 +116,7 @@ impl Default for FeedPlayer {
 
 impl FeedPlayer {
     pub fn new() -> Self {
-        FeedPlayer { status: Default::default(), shared: None, thread: None, window: None, acb: None, acb_refused: None, live_keep: Default::default() }
+        FeedPlayer { status: Default::default(), shared: None, thread: None, window: None, acb: None, acb_refused: None, live_keep: Default::default(), stereo_start: None }
     }
 
     /// libplayerAPIs is present, every needed symbol resolved and no object was quarantined.
@@ -124,6 +139,7 @@ impl FeedPlayer {
                 // webOS 3 and 4: only HDR10 is declared to the plane (`feed_rules::hdr10_source_info`).
                 allow_hlg: !crate::vplane::feed(),
                 prefer_aac: crate::device::webos3(),
+                surround: prefs.surround && !resolved.is_live && !SURROUND_REFUSED.load(Relaxed),
                 allow_av1: crate::device::av1_decoder(),
                 need_url: matches!(prefs.transport, Transport::Direct),
                 // The same track engine A's manifest would play (#31).
@@ -151,6 +167,9 @@ impl FeedPlayer {
     ) -> anyhow::Result<()> {
         self.stop();
         let choice = Self::choose(&resolved, &prefs).ok_or_else(|| anyhow::anyhow!("no format engine B can play"))?;
+        let stereo_start = choice.surround().then(|| {
+            Box::new(StereoStart { video_id: video_id.clone(), resolved: resolved.clone(), prefs: Prefs { surround: false, ..prefs.clone() }, window_id: window_id.clone(), refresh: refresh.clone() })
+        });
         let duration_ms = choice.video["approxDurationMs"]
             .as_str()
             .and_then(|s| s.parse().ok())
@@ -212,6 +231,7 @@ impl FeedPlayer {
         let plan = Plan {
             video_fmt: choice.video.clone(),
             audio_fmt: choice.audio.clone(),
+            surround: choice.surround(),
             transport: if resolved.is_live {
                 Transport::Live
             } else if matches!(prefs.transport, Transport::Direct) && is_recording(&choice.video) {
@@ -234,6 +254,7 @@ impl FeedPlayer {
             plx_machine::present::wake_from_worker();
         })?;
         self.shared = Some(shared);
+        self.stereo_start = stereo_start;
         self.thread = Some(t);
         self.live_keep = live_keep::LiveKeep::new(prefs.keep_live);
         Ok(())
@@ -254,6 +275,16 @@ impl FeedPlayer {
     /// or drives the ACB plane binding (webOS 4).
     pub fn tick(&mut self) {
         let Some(sh) = self.shared.clone() else { return };
+        if sh.stereo.load(Relaxed) {
+            SURROUND_REFUSED.store(true, Relaxed);
+            if let Some(s) = self.stereo_start.take() {
+                let at = self.status.lock().unwrap().position_ms;
+                if let Err(e) = self.start(s.video_id, s.resolved, s.prefs, s.window_id, Some(at), s.refresh) {
+                    self.fail(&format!("{e:#}"));
+                }
+            }
+            return;
+        }
         let jump = {
             let s = self.status.lock().unwrap();
             let playing = s.phase == Phase::Playing && s.buffering_since.is_none();

@@ -87,6 +87,8 @@ pub enum Transport {
 pub struct Plan {
     pub video_fmt: Value,
     pub audio_fmt: Option<Value>,
+    /// `audio_fmt` is a Dolby 5.1 track.
+    pub surround: bool,
     pub transport: Transport,
     pub resolved: yt_core::streams::Resolved,
     pub user_agent: String,
@@ -102,6 +104,8 @@ pub struct Shared {
     pub status: Arc<Mutex<Status>>,
     pub cmds: Mutex<VecDeque<Cmd>>,
     pub stop: AtomicBool,
+    /// The TV's player refused the 5.1 sound: the main thread starts the video again in stereo.
+    pub stereo: AtomicBool,
     /// Decoded raster to place the exported window for (taken by the main thread).
     pub place: Mutex<Option<(u32, u32)>>,
     /// webOS 4 (ACB): what the main thread's plane bind reads and records (`FeedPlayer::acb_tick`).
@@ -134,6 +138,7 @@ impl Shared {
             status,
             cmds: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            stereo: AtomicBool::new(false),
             place: Mutex::new(None),
             plane: Mutex::new(PlaneLink::default()),
             release_req: AtomicU32::new(0),
@@ -326,6 +331,8 @@ fn audio_decl(t: &TrackInfo) -> Option<AudioDecl> {
     match t.codec {
         Codec::Aac => Some(AudioDecl::Aac),
         Codec::Opus => Some(AudioDecl::Opus { channels: t.channels.max(1) as u8, head: t.config.clone() }),
+        Codec::Ac3 => Some(AudioDecl::Ac3),
+        Codec::Eac3 => Some(AudioDecl::Eac3 { channels: t.channels.max(1) as u8, rate: if t.sample_rate > 0 { t.sample_rate } else { 48_000 } }),
         _ => None,
     }
 }
@@ -402,6 +409,13 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
     video.wake();
     audio.wake();
     if let Err(e) = r {
+        // The TV's player gave up on a video with 5.1 sound: it is started again in stereo
+        // (`FeedPlayer::tick`), which every set plays.
+        if crate::feed_rules::stereo_instead(plan.surround, &e) {
+            crate::log(&format!("feed: with 5.1 sound: {e}; again in stereo"));
+            sh.stereo.store(true, Release);
+            return;
+        }
         fail(&sh, e);
     }
 }

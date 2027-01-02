@@ -89,9 +89,9 @@ fn usable(f: &Value) -> bool {
 }
 
 /// An AAC (MP4) audio format of `audio_track` (`None`: the default track), not the DRC or voice-boost
-/// variant (copies of the same itag).
+/// variant (copies of the same itag). Dolby 5.1 is in MP4 too: one set must not switch between codecs.
 fn audio_of_track(f: &Value, audio_track: Option<&str>) -> bool {
-    f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4"))
+    f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4") && m.contains("mp4a"))
         && !crate::sabr::formats::is_variant(f)
         && match audio_track {
             Some(id) => f["audioTrack"]["id"].as_str() == Some(id),

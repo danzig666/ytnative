@@ -474,6 +474,8 @@ fn feed_reason(resolved: &yt_core::streams::Resolved, prefs: &crate::feed::Prefs
         // Fast video start: the ring's URLs are cut off about half a minute in, and only engine B
         // moves on to the TV client's without a pause (engine A would have to start again).
         Some(_) if prefer && !for_speed && yt_core::streams::fast_start() && !yt_core::streams::from_tv_client(resolved) => "fast video start",
+        // Only engine B plays the Dolby track.
+        Some(c) if prefer && c.surround() => "5.1 sound",
         Some(c) if prefer && (c.video_codec != crate::feed::VideoCodec::H264 || c.video["height"].as_u64().unwrap_or(0) > 1080) => "engine setting",
         _ => return None,
     };
@@ -964,7 +966,9 @@ fn run(
                 let delay = crate::settings::AUDIO_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) != 0;
                 *for_speed || !crate::feed::FeedPlayer::available() || !(*prefer || window_id.is_none() || delay || tv_lite())
             });
-        if start_ms.unwrap_or(0) > RING_RESUME_LIMIT_MS || system_player {
+        // 5.1 sound: only the TV client is given the Dolby tracks.
+        let surround = feed.as_ref().is_some_and(|(p, _, for_speed, _)| p.surround && !for_speed);
+        if start_ms.unwrap_or(0) > RING_RESUME_LIMIT_MS || system_player || surround {
             yt_core::streams::prefer_tv_client_once();
         }
         match g.as_mut().unwrap().resolve(video_id) {

@@ -42,6 +42,10 @@ pub enum Codec {
     Av1,
     Aac,
     Opus,
+    /// Dolby Digital.
+    Ac3,
+    /// Dolby Digital Plus.
+    Eac3,
     /// A sample entry / CodecID this crate does not frame (kept for diagnostics).
     Other(String),
 }

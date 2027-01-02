@@ -23,6 +23,13 @@ pub fn hdr10_source_info(envelope: &str, color: &yt_core::demux::Color) -> Optio
     Some(v.to_string())
 }
 
+/// A session with 5.1 sound that ended with `err` is started again in stereo: the TV's player
+/// refused it. Not for the network's errors, a decoder taken by another app or a player that hangs.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn stereo_instead(surround: bool, err: &str) -> bool {
+    surround && err.starts_with("The TV's video player") && err.contains("refus")
+}
+
 /// How far the fetchers read ahead of the playhead, and how many bytes a lane may hold.
 #[cfg_attr(windows, allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +287,16 @@ mod tests {
         assert_eq!((old.video_bytes, old.video_hard(), old.audio_hard()), (12 << 20, 18 << 20, 4 << 20));
         // Still more than playback waits for before it starts.
         assert!(old.ns > PRIME_VIDEO_MAX_NS);
+    }
+
+    #[test]
+    fn a_refused_surround_track_falls_back_to_stereo() {
+        assert!(stereo_instead(true, "The TV's video player refused this video: error 601 x"));
+        assert!(stereo_instead(true, "The TV's video player kept refusing the video's data"));
+        assert!(!stereo_instead(false, "The TV's video player refused this video"));
+        for other in ["The TV's video player stopped responding. Restart ytnative.", "the TV took the video decoder back", "itag 380: HTTP 403"] {
+            assert!(!stereo_instead(true, other), "{other}");
+        }
     }
 
     #[test]

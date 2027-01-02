@@ -1644,6 +1644,7 @@ impl AppRig {
         self.player.tick();
         self.chapter_note();
         crate::tvhealth::configure(self.store.settings.tv_warnings, self.store.settings.tv_warn_temp, self.store.settings.tv_warn_cpu);
+        crate::ui::set_hdr_level(self.store.settings.hdr_controls.level());
         crate::settings::AUDIO_DELAY_MS.store(self.store.settings.audio_delay_ms.clamp(-2000, 2000), std::sync::atomic::Ordering::Relaxed);
         // Ease the video window toward its target (comments: zoom out to the left), one placement
         // per frame while it moves.
@@ -3315,6 +3316,7 @@ impl AppRig {
             };
             let mut fp = crate::feed::Prefs::new(max_height, codec);
             fp.allow_hdr = s.hdr;
+            fp.surround = s.surround;
             fp.keep_live = s.keep_live;
             fp.audio_only = audio_only;
             fp.audio_track = prefs.audio_track.clone();

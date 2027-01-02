@@ -72,7 +72,10 @@ Extras (captions, SponsorBlock, ...) stay the host's job as with engine A.
 `select::choose`: H.264 is capped at 1080p (webOS 10 refuses H.264 declared at 4K; YouTube has no
 H.264 above 1080p worth having). Candidates in order: the requested codec, then VP9, AV1, H.264
 (> 1080p requested) or H.264, VP9, AV1 (≤ 1080p). The highest height wins; at equal height the
-earlier codec; within a codec, fps then bitrate. HDR formats only with `allow_hdr` (then preferred
+earlier codec; within a codec, fps then bitrate. Audio: with `surround` the Dolby track (AC-3, itag 380, before
+E-AC-3, 328) of the same audio track; if the TV's player refuses it the video starts again in stereo
+(`feed_rules::stereo_instead`). Of the clients here only the TV client (signed in or not) was given the Dolby tracks (2027-01), so it is
+asked first then, fast start or not. HDR formats only with `allow_hdr` (then preferred
 at equal height). Audio: Opus (251) with VP9/AV1, AAC (140) with H.264, each falling back to the
 other; on webOS 3 AAC always comes first (Opus gave no sound and a stalled picture there, #7). On
 webOS 3 and 4 HLG formats are left out and a PQ one is declared HDR10 to the ACB plane

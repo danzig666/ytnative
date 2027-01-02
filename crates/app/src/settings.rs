@@ -123,6 +123,35 @@ impl OkAction {
     }
 }
 
+/// How bright the controls, panels and subtitles are over HDR video: an OLED at HDR brightness
+/// makes them glare, a dimmer LCD leaves dimmed ones hard to read (#102).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HdrControls {
+    Dimmed,
+    Slight,
+    Full,
+}
+
+impl HdrControls {
+    pub const ALL: &'static [HdrControls] = &[HdrControls::Dimmed, HdrControls::Slight, HdrControls::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HdrControls::Dimmed => "Dimmed",
+            HdrControls::Slight => "Slightly dimmed",
+            HdrControls::Full => "Full brightness",
+        }
+    }
+
+    pub fn level(self) -> f32 {
+        match self {
+            HdrControls::Dimmed => 0.55,
+            HdrControls::Slight => 0.78,
+            HdrControls::Full => 1.0,
+        }
+    }
+}
+
 /// What a pair of remote keys does in the player (CH+ / CH-, fast-forward / rewind), as
 /// SmartTube lets them be set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +397,9 @@ pub struct Settings {
     pub codec: Codec,
     /// Play HDR (PQ/HLG) formats when a video has them (engine B).
     pub hdr: bool,
+    pub hdr_controls: HdrControls,
+    /// Dolby Digital 5.1 sound when a video has it (engine B).
+    pub surround: bool,
     pub speed: f32,
     pub remember_speed: RememberSpeed,
     /// Speeds remembered per channel (by channel name).
@@ -660,6 +692,8 @@ impl Default for Settings {
             min_height: 720,
             codec: Codec::Avc,
             hdr: false,
+            hdr_controls: HdrControls::Dimmed,
+            surround: false,
             speed: 1.0,
             remember_speed: RememberSpeed::Off,
             speed_by_channel: Default::default(),

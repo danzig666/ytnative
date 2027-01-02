@@ -638,6 +638,13 @@ pub const SCRIM: [f32; 4] = [0.0, 0.0, 0.0, 0.62];
 thread_local! {
     /// Brightness of UI ink while it is drawn over HDR video (1 = normal).
     static UI_DIM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// What [`HdrDim`] dims to ("Controls and subtitles over HDR").
+    static HDR_LEVEL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.55) };
+}
+
+/// The brightness of the controls and subtitles over HDR video (1 = as over SDR).
+pub fn set_hdr_level(level: f32) {
+    HDR_LEVEL.with(|l| l.set(level));
 }
 
 /// While alive, [`text`], [`fill`] and [`icon::draw`] draw darker: the panel runs at HDR
@@ -647,7 +654,7 @@ pub struct HdrDim(f32);
 impl HdrDim {
     /// Dims when `hdr` (the pipeline reports an HDR type) is on.
     pub fn begin(hdr: bool) -> HdrDim {
-        let prev = UI_DIM.with(|d| d.replace(if hdr { 0.55 } else { 1.0 }));
+        let prev = UI_DIM.with(|d| d.replace(if hdr { HDR_LEVEL.with(|l| l.get()) } else { 1.0 }));
         HdrDim(prev)
     }
 }
