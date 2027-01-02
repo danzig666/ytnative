@@ -46,6 +46,7 @@ static void sf_log(const char *fmt, ...) {
 #define SYM_FLUSH     "_ZN17StarfishMediaAPIs5flushEv"
 #define SYM_SEEK      "_ZN17StarfishMediaAPIs4SeekEPKc"
 #define SYM_VOLUME    "_ZN17StarfishMediaAPIs9setVolumeEPKc"
+#define SYM_HDRINFO   "_ZN17StarfishMediaAPIs10setHdrInfoEPKc"
 #define SYM_PLAYRATE  "_ZN17StarfishMediaAPIs11SetPlayRateEPKc"
 #define SYM_EOS       "_ZN17StarfishMediaAPIs7pushEOSEv"
 #define SYM_FEED_CXX11 "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc"
@@ -73,7 +74,7 @@ static struct {
     SMP_VoidFn dtor;
     SMP_IntFn play, pause, unload, is_loaded, flush, push_eos;
     SMP_VoidFn foreground;
-    SMP_StrArgFn seek, set_volume, set_play_rate;
+    SMP_StrArgFn seek, set_volume, set_play_rate, set_hdr_info;
     SMP_LoadWithContextFn load_ctx;
     SMP_FeedFn feed;
     CowStringDtorFn feed_reply_dtor;
@@ -115,6 +116,7 @@ static void sf_resolve_once(void) {
     R(foreground, SMP_VoidFn, SYM_FOREGROUND);
     R(seek, SMP_StrArgFn, SYM_SEEK);
     R(set_volume, SMP_StrArgFn, SYM_VOLUME);
+    R(set_hdr_info, SMP_StrArgFn, SYM_HDRINFO); /* optional */
     R(set_play_rate, SMP_StrArgFn, SYM_PLAYRATE);
     R(load_ctx, SMP_LoadWithContextFn, SMP_LOAD_WITH_CONTEXT_SYMBOL);
     R(real_hook, SMP_CallbackHook, SMP_CALLBACK_HOOK_SYMBOL);
@@ -314,6 +316,11 @@ int sf_set_volume(int volume) {
     char json[32];
     snprintf(json, sizeof json, "{\"volume\":%d}", volume);
     return L.set_volume(o, json) & 0xff;
+}
+/* Tells the player the picture is HDR where its stream does not say so (VP9). */
+int sf_set_hdr_info(const char *json) {
+    void *o = sf_ready_object();
+    return o && json && L.set_hdr_info ? L.set_hdr_info(o, json) & 0xff : 0;
 }
 /* Playback speed: SetPlayRate {"playRate":r,"audioOutput":true} (what webOS's browser sends for a
  * <video> playbackRate; audio keeps playing, pitch-corrected by the pipeline). */

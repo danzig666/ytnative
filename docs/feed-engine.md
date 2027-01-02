@@ -79,7 +79,8 @@ asked first then, fast start or not. HDR formats only with `allow_hdr` (then pre
 at equal height). Audio: Opus (251) with VP9/AV1, AAC (140) with H.264, each falling back to the
 other; on webOS 3 AAC always comes first (Opus gave no sound and a stalled picture there, #7). On
 webOS 3 and 4 HLG formats are left out and a PQ one is declared HDR10 to the ACB plane
-(`feed_rules::hdr10_source_info`). `need_url` (ranged mode) skips formats without a direct URL.
+(`feed_rules::hdr10_source_info`). On webOS 5+ the player is told about a VP9
+picture in PQ or HLG with `setHdrInfo` right after the Load (`feed_rules::hdr_info`); a C3 stayed in SDR without. `need_url` (ranged mode) skips formats without a direct URL.
 
 ## Load payload
 

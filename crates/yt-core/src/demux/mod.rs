@@ -58,6 +58,21 @@ pub struct Color {
     pub transfer: u8,
     pub matrix: u8,
     pub full_range: bool,
+    /// What the picture was mastered on and how bright it gets, when the container says (Matroska).
+    pub light: Option<Light>,
+}
+
+/// HDR10's static metadata in the units of its SEI messages: chromaticities in 1/50000, the
+/// display's luminances in 1/10000 cd/m2, the content's light levels in cd/m2.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Light {
+    /// (x, y) of green, blue and red, the SEI's order.
+    pub primaries: [(u32, u32); 3],
+    pub white: (u32, u32),
+    pub min: u32,
+    pub max: u32,
+    pub max_cll: u32,
+    pub max_fall: u32,
 }
 
 impl Color {

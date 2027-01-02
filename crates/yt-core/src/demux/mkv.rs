@@ -31,6 +31,9 @@ const ID_MATRIX: u32 = 0x55B1;
 const ID_RANGE: u32 = 0x55B9;
 const ID_TRANSFER: u32 = 0x55BA;
 const ID_PRIMARIES: u32 = 0x55BB;
+const ID_MAX_CLL: u32 = 0x55BC;
+const ID_MAX_FALL: u32 = 0x55BD;
+const ID_MASTERING: u32 = 0x55D0;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -88,6 +91,22 @@ fn float(b: &[u8]) -> f64 {
         8 => f64::from_be_bytes(b.try_into().unwrap()),
         _ => 0.0,
     }
+}
+
+/// `MasteringMetadata`; None unless the primaries, the white point and the peak are all there.
+fn mastering(b: &[u8]) -> Option<super::Light> {
+    // R, G, B and white (x, y), then the brightest and the darkest: 0x55D1 to 0x55DA.
+    let mut v = [0.0f64; 10];
+    for (id, b) in elements(b) {
+        if (0x55D1..=0x55DA).contains(&id) {
+            v[(id - 0x55D1) as usize] = float(b);
+        }
+    }
+    if v[..9].iter().any(|x| !(*x > 0.0)) {
+        return None;
+    }
+    let xy = |i: usize| ((v[i] * 50_000.0).round() as u32, (v[i + 1] * 50_000.0).round() as u32);
+    Some(super::Light { primaries: [xy(2), xy(4), xy(0)], white: xy(6), max: (v[8] * 10_000.0).round() as u32, min: (v[9] * 10_000.0).round() as u32, max_cll: 0, max_fall: 0 })
 }
 
 /// Iterates complete child elements of a master element body: (id, body).
@@ -350,16 +369,21 @@ impl MkvDemuxer {
                                 ID_PIXEL_WIDTH => t.width = uint(b) as u32,
                                 ID_PIXEL_HEIGHT => t.height = uint(b) as u32,
                                 ID_COLOUR => {
-                                    let mut c = Color { primaries: 2, transfer: 2, matrix: 2, full_range: false };
+                                    let mut c = Color { primaries: 2, transfer: 2, matrix: 2, ..Default::default() };
+                                    let (mut light, mut cll, mut fall) = (None, 0, 0);
                                     for (id, b) in elements(b) {
                                         match id {
                                             ID_MATRIX => c.matrix = uint(b) as u8,
                                             ID_TRANSFER => c.transfer = uint(b) as u8,
                                             ID_PRIMARIES => c.primaries = uint(b) as u8,
                                             ID_RANGE => c.full_range = uint(b) == 2,
+                                            ID_MAX_CLL => cll = uint(b) as u32,
+                                            ID_MAX_FALL => fall = uint(b) as u32,
+                                            ID_MASTERING => light = mastering(b),
                                             _ => {}
                                         }
                                     }
+                                    c.light = light.map(|l| super::Light { max_cll: cll, max_fall: fall, ..l });
                                     t.color = Some(c);
                                 }
                                 _ => {}

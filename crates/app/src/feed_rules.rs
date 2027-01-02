@@ -23,6 +23,46 @@ pub fn hdr10_source_info(envelope: &str, color: &yt_core::demux::Color) -> Optio
     Some(v.to_string())
 }
 
+/// webOS 5+: what the TV's player is told (`setHdrInfo`) about a VP9 picture in PQ or HLG, whose
+/// colours are in the container only: without it the TV stays in SDR (found on a C3). Kodi's and
+/// ss4s's JSON. The mastering data is always sent, as some TVs crash without (Kodi): a P3 display of
+/// 1000 cd/m2 where the file doesn't say. None for SDR.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn hdr_info(c: &yt_core::demux::Color) -> Option<String> {
+    let kind = match c.transfer {
+        16 => "HDR10",
+        18 => "HLG",
+        _ => return None,
+    };
+    let l = c.light.clone().unwrap_or(yt_core::demux::Light {
+        primaries: [(13_250, 34_500), (7_500, 3_000), (34_000, 16_000)],
+        white: (15_635, 16_450),
+        min: 1,
+        max: 10_000_000,
+        max_cll: 0,
+        max_fall: 0,
+    });
+    let [g, b, r] = l.primaries;
+    Some(
+        serde_json::json!({
+            "hdrType": kind,
+            "sei": {
+                "displayPrimariesX0": g.0, "displayPrimariesY0": g.1,
+                "displayPrimariesX1": b.0, "displayPrimariesY1": b.1,
+                "displayPrimariesX2": r.0, "displayPrimariesY2": r.1,
+                "whitePointX": l.white.0, "whitePointY": l.white.1,
+                "minDisplayMasteringLuminance": l.min, "maxDisplayMasteringLuminance": l.max,
+                "maxContentLightLevel": l.max_cll, "maxPicAverageLightLevel": l.max_fall,
+            },
+            "vui": {
+                "transferCharacteristics": c.transfer, "colorPrimaries": c.primaries,
+                "matrixCoeffs": c.matrix, "videoFullRangeFlag": c.full_range,
+            },
+        })
+        .to_string(),
+    )
+}
+
 /// A session with 5.1 sound that ended with `err` is started again in stereo: the TV's player
 /// refused it. Not for the network's errors, a decoder taken by another app or a player that hangs.
 #[cfg_attr(windows, allow(dead_code))]
@@ -300,9 +340,23 @@ mod tests {
     }
 
     #[test]
+    fn the_player_is_told_about_vp9_hdr() {
+        let mut c = yt_core::demux::Color { primaries: 9, transfer: 16, matrix: 9, ..Default::default() };
+        let v: serde_json::Value = serde_json::from_str(&hdr_info(&c).unwrap()).unwrap();
+        assert_eq!((v["hdrType"].as_str(), v["sei"]["maxDisplayMasteringLuminance"].as_i64(), v["vui"]["videoFullRangeFlag"].as_bool()), (Some("HDR10"), Some(10_000_000), Some(false)));
+        c.light = Some(yt_core::demux::Light { primaries: [(1, 2), (3, 4), (5, 6)], max: 40_000_000, max_cll: 900, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&hdr_info(&c).unwrap()).unwrap();
+        assert_eq!((v["sei"]["displayPrimariesX0"].as_i64(), v["sei"]["displayPrimariesY2"].as_i64(), v["sei"]["maxContentLightLevel"].as_i64()), (Some(1), Some(6), Some(900)));
+        c.transfer = 18;
+        assert!(hdr_info(&c).unwrap().contains("\"HLG\""));
+        c.transfer = 1;
+        assert!(hdr_info(&c).is_none());
+    }
+
+    #[test]
     fn a_pq_picture_is_declared_hdr10() {
         let env = r#"{"context":"_x","content":"movie","video":{"frameRate":0,"width":3840,"height":2160,"hdrType":"none"}}"#;
-        let color = |transfer| yt_core::demux::Color { primaries: 9, transfer, matrix: 9, full_range: false };
+        let color = |transfer| yt_core::demux::Color { primaries: 9, transfer, matrix: 9, ..Default::default() };
         let v: serde_json::Value = serde_json::from_str(&hdr10_source_info(env, &color(16)).unwrap()).unwrap();
         assert_eq!((v["video"]["hdrType"].as_str(), v["video"]["mediaVui"]["transferCharacteristics"].as_i64()), (Some("HDR10"), Some(16)));
         assert_eq!((v["context"].as_str(), v["video"]["width"].as_i64()), (Some("_x"), Some(3840)));

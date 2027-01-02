@@ -33,6 +33,8 @@ pub struct Events {
     pub source_info: Mutex<Option<std::ffi::CString>>,
     /// The pipeline's `video.hdrType` ("none", "HDR10", "HLG", ...), taken by the engine.
     pub hdr: Mutex<Option<String>>,
+    /// The player took our word (`set_hdr_info`) that the picture is HDR.
+    pub hdr_told: AtomicBool,
 }
 
 impl Events {
@@ -153,6 +155,7 @@ mod ffi {
         pub fn sf_play() -> c_int;
         pub fn sf_pause() -> c_int;
         pub fn sf_set_volume(v: c_int) -> c_int;
+        pub fn sf_set_hdr_info(json: *const c_char) -> c_int;
         pub fn sf_set_play_rate(rate: f64) -> c_int;
         pub fn sf_seek_ms(ms: i64) -> c_int;
         pub fn sf_push_eos() -> c_int;
@@ -178,6 +181,7 @@ mod ffi {
     pub unsafe fn sf_play() -> c_int { 0 }
     pub unsafe fn sf_pause() -> c_int { 0 }
     pub unsafe fn sf_set_volume(_: c_int) -> c_int { 0 }
+    pub unsafe fn sf_set_hdr_info(_: *const c_char) -> c_int { 0 }
     pub unsafe fn sf_set_play_rate(_: f64) -> c_int { 0 }
     pub unsafe fn sf_seek_ms(_: i64) -> c_int { 0 }
     pub unsafe fn sf_push_eos() -> c_int { 0 }
@@ -217,6 +221,11 @@ pub fn pause() -> bool {
 }
 pub fn set_volume(v: i32) -> bool {
     unsafe { ffi::sf_set_volume(v) != 0 }
+}
+/// `feed_rules::hdr_info`. False also where the library has no such call.
+pub fn set_hdr_info(json: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(json) else { return false };
+    unsafe { ffi::sf_set_hdr_info(c.as_ptr()) != 0 }
 }
 pub fn set_play_rate(rate: f32) -> bool {
     unsafe { ffi::sf_set_play_rate(rate as f64) != 0 }

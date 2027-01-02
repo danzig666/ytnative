@@ -184,7 +184,8 @@ impl Pipe {
     /// `max_wait`: how long to wait for loadCompleted before feeding anyway (a trick-play
     /// pipeline only completes once it has data: 4 to 10 s of nothing on the C3). The wait gives
     /// up at once when the session is being stopped.
-    fn open(payload: &str, sh: &Shared, max_wait: Duration) -> Result<Pipe, String> {
+    /// `hdr`: what the player is told about a picture whose stream does not say it is HDR.
+    fn open(payload: &str, hdr: Option<&str>, sh: &Shared, max_wait: Duration) -> Result<Pipe, String> {
         let stop = &sh.stop;
         let ev = Events::new();
         let epoch = sys::route(ev.clone());
@@ -195,6 +196,12 @@ impl Pipe {
             return Err(if sys::blocked() { "The TV's video player stopped responding. Restart ytnative.".into() } else { "The TV's video player refused this video".into() });
         }
         crate::log(&format!("feed: Load returned after {} ms", t0.elapsed().as_millis()));
+        // Right after the Load, as Kodi does.
+        if let Some(h) = hdr {
+            let ok = sys::set_hdr_info(h);
+            crate::log(&format!("feed: setHdrInfo({h}) -> {ok}"));
+            ev.hdr_told.store(ok, Relaxed);
+        }
         while !(ev.load_completed.load(Relaxed) || sys::is_load_completed()) {
             // Not in the `if let` itself: its lock would be held through the teardown, whose late
             // error callback waits for that lock while the teardown waits for the callback.
@@ -516,9 +523,13 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
     // A container without colours: what YouTube says about the format.
     let color = vt.color.clone().filter(|c| c.transfer > 2).or_else(|| {
         let pq = plan.video_fmt["colorInfo"]["transferCharacteristics"].as_str().is_some_and(|t| t.contains("2084"));
-        pq.then_some(yt_core::demux::Color { primaries: 9, transfer: 16, matrix: 9, full_range: false })
+        pq.then_some(yt_core::demux::Color { primaries: 9, transfer: 16, matrix: 9, ..Default::default() })
     });
     let acb_pq = plan.window_id.is_none() && color.as_ref().is_some_and(|c| c.transfer == 16);
+    // webOS 5+: no plane to declare the colours to, the player itself is told.
+    let hdr_info = color.as_ref().filter(|_| plan.window_id.is_some() && vdecl == VideoDecl::Vp9).and_then(crate::feed_rules::hdr_info);
+    let hdr_info = hdr_info.as_deref();
+    let hdr_kind = if color.as_ref().is_some_and(|c| c.transfer == 18) { "HLG" } else { "HDR10" };
     sh.plane.lock().unwrap().color = color;
     let plain_payload = payload::build(&spec);
     // The pipeline a speed change reloads into (4K; any video on webOS 4), until it failed once.
@@ -557,7 +568,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
     *sh.place.lock().unwrap() = Some((vt.width, vt.height));
 
     let mut shift = video.peek_pts().unwrap_or(0).max(0);
-    let mut pipe = Pipe::open(&payload, sh, load_wait)?;
+    let mut pipe = Pipe::open(&payload, hdr_info, sh, load_wait)?;
     // Since when the current priming (Load or seek) has been waiting.
     let mut prime_since = Instant::now();
     let mut base = 0i64; // fed-timeline anchor of the current Load/seek
@@ -746,7 +757,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                     native_seek = false;
                 }
                 pipe.close(sh);
-                pipe = Pipe::open(&payload, sh, load_wait)?;
+                pipe = Pipe::open(&payload, hdr_info, sh, load_wait)?;
                 pipe_rate = 1.0;
                 if let Some(v) = volume {
                     sys::set_volume(v);
@@ -871,8 +882,8 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
         }
         if let Some(h) = pipe.ev.hdr.lock().unwrap().take() {
             crate::log(&format!("feed: pipeline hdrType={h}"));
-            // The plane is told HDR10 (`FeedPlayer::acb_tick`) where the pipeline doesn't know.
-            let h = if acb_pq && h == "none" { "HDR10".to_string() } else { h };
+            // The plane is told HDR10 (`FeedPlayer::acb_tick`), or the player was told (`setHdrInfo`), where the pipeline doesn't know.
+            let h = if h == "none" && (acb_pq || pipe.ev.hdr_told.load(Relaxed)) { hdr_kind.to_string() } else { h };
             sh.status.lock().unwrap().hdr = h;
             wake();
         }

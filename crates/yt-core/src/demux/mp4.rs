@@ -555,7 +555,7 @@ fn parse_visual_entry(fourcc: &[u8; 4], entry: &[u8], info: &mut TrackInfo) -> O
             let c = get(b"vpcC")?;
             // vpcC (version 1): profile, level, bitDepth|chroma|fullRange, primaries, transfer, matrix.
             if c.len() >= 10 {
-                info.color = Some(Color { primaries: c[7], transfer: c[8], matrix: c[9], full_range: c[6] & 1 != 0 });
+                info.color = Some(Color { primaries: c[7], transfer: c[8], matrix: c[9], full_range: c[6] & 1 != 0, light: None });
             }
             info.config = c;
         }
@@ -572,6 +572,7 @@ fn parse_visual_entry(fourcc: &[u8; 4], entry: &[u8], info: &mut TrackInfo) -> O
                 transfer: colr[7],
                 matrix: colr[9],
                 full_range: colr[10] & 0x80 != 0,
+                light: None,
             });
         }
     }

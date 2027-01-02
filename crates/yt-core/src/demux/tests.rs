@@ -298,7 +298,9 @@ fn block(track: u8, rel: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
 fn webm_demux_blocks_cues_and_lacing() {
     let ebml = el(0x1A45_DFA3, &el(0x4282, b"webm"));
     let info = el(0x1549_A966, &cat(&[&u(0x2A_D7B1, 1_000_000), &el(0x4489, &5000f64.to_be_bytes())]));
-    let colour = el(0x55B0, &cat(&[&u(0x55BA, 16), &u(0x55BB, 9), &u(0x55B1, 9)]));
+    let f = |id: u32, x: f64| el(id, &x.to_be_bytes());
+    let mastering = el(0x55D0, &cat(&[&f(0x55D1, 0.68), &f(0x55D2, 0.32), &f(0x55D3, 0.265), &f(0x55D4, 0.69), &f(0x55D5, 0.15), &f(0x55D6, 0.06), &f(0x55D7, 0.3127), &f(0x55D8, 0.329), &f(0x55D9, 1000.0), &f(0x55DA, 0.0001)]));
+    let colour = el(0x55B0, &cat(&[&u(0x55BA, 16), &u(0x55BB, 9), &u(0x55B1, 9), &u(0x55BC, 900), &u(0x55BD, 300), &mastering]));
     let video = el(0xAE, &cat(&[&u(0xD7, 1), &u(0x83, 1), &el(0x86, b"V_VP9"), &el(0xE0, &cat(&[&u(0xB0, 3840), &u(0xBA, 2160), &colour]))]));
     let audio = el(
         0xAE,
@@ -331,6 +333,8 @@ fn webm_demux_blocks_cues_and_lacing() {
     assert_eq!(t.len(), 2);
     assert_eq!((t[0].codec.clone(), t[0].width, t[0].height), (Codec::Vp9, 3840, 2160));
     assert!(t[0].color.as_ref().unwrap().is_hdr());
+    let light = t[0].color.as_ref().unwrap().light.clone().unwrap();
+    assert_eq!(light, Light { primaries: [(13_250, 34_500), (7_500, 3_000), (34_000, 16_000)], white: (15_635, 16_450), min: 1, max: 10_000_000, max_cll: 900, max_fall: 300 });
     assert_eq!((t[1].codec.clone(), t[1].channels, t[1].sample_rate), (Codec::Opus, 2, 48000));
     assert_eq!(d.duration_ns(), Some(5_000_000_000));
     let seg_data = (ebml.len() + 5) as u64;

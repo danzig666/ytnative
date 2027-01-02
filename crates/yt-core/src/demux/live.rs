@@ -272,6 +272,16 @@ fn live_aac() {
     check_ranged("aac", &[140]);
 }
 
+/// A VP9 HDR picture's colours and mastering data, as the TV's player is told them.
+#[test]
+#[ignore]
+fn live_vp9_hdr_light() {
+    let r = crate::session::Session::new().unwrap().resolve_tv("yuisPVUS_OQ").unwrap();
+    let t = RangedTrack::open(http(), by_itag(&r.adaptive, 337).unwrap(), r.client.user_agent()).unwrap();
+    println!("{:?}", t.track().color);
+    assert!(t.track().color.as_ref().unwrap().light.is_some());
+}
+
 /// Both Dolby 5.1 tracks. Only the TV client is given them.
 #[test]
 #[ignore]
